@@ -38,7 +38,6 @@ jobs:
       PACKAGE_VERSION: ${{ inputs.package_version }}
       PREPARED_TAG: ${{ inputs.prepared_build_tag }}
       PROD_KEYS_CONTENT: ${{ secrets.PROD_KEYS }}
-      NXW_TOOLCHAIN_URL: ${{ secrets.NXW_TOOLCHAIN_URL }}
 
     steps:
       - name: Checkout NXNative Windows
@@ -51,7 +50,6 @@ jobs:
         run: |
           if (-not $env:GH_TOKEN) { throw "Missing PORTS_TOKEN secret with read access to WavyKisuke/Ports." }
           if (-not $env:PROD_KEYS_CONTENT) { throw "Missing PROD_KEYS secret. Store the contents of your own prod.keys file as a repository secret." }
-          if (-not $env:NXW_TOOLCHAIN_URL) { throw "Missing NXW_TOOLCHAIN_URL secret. It must be a direct HTTPS download URL for the prepared Windows NXNative toolchain ZIP (LLVM, Metal Developer Tools for Windows, iPhoneOS SDK, spirv-cross and zstd)." }
 
       - name: Free Windows runner disk space
         shell: pwsh
@@ -66,7 +64,7 @@ jobs:
           )) {
             if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue }
           }
-          choco install 7zip zstd -y --no-progress
+          choco install 7zip zstd llvm -y --no-progress
           Get-PSDrive -Name C | Format-List
 
       - name: Set up Python and .NET
@@ -77,30 +75,57 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
-      - name: Download and install Windows NXNative toolchain
+      - name: Download Apple tools from Ports Tools release
         shell: pwsh
         run: |
           $tools = Join-Path $env:RUNNER_TEMP "nxw-tools"
-          New-Item -ItemType Directory -Force -Path $tools | Out-Null
-          Invoke-WebRequest -Uri $env:NXW_TOOLCHAIN_URL -OutFile (Join-Path $env:RUNNER_TEMP "nxw-toolchain.zip")
-          7z x (Join-Path $env:RUNNER_TEMP "nxw-toolchain.zip") "-o$tools" -y | Out-Host
-          $required = @(
-            (Join-Path $tools "llvm"),
-            (Join-Path $tools "metal_tools"),
-            (Join-Path $tools "ios_sdk"),
-            (Join-Path $tools "spirv_cross_dir"),
-            (Join-Path $tools "zstd_dir")
-          )
-          foreach ($p in $required) { if (-not (Test-Path $p)) { throw "Toolchain ZIP is missing expected directory: $p" } }
+          $downloads = Join-Path $env:RUNNER_TEMP "nxw-downloads"
+          $sdkOut = Join-Path $env:GITHUB_WORKSPACE "win/sdk/out"
+          New-Item -ItemType Directory -Force -Path $tools,$downloads,$sdkOut | Out-Null
+
+          gh release download Tools --repo WavyKisuke/Ports --pattern "Metal_Developer_Tools6.2Windows.exe" --pattern "Xcode_27.3.xip" --dir $downloads
+          $metalInstaller = Join-Path $downloads "Metal_Developer_Tools6.2Windows.exe"
+          $xip = Join-Path $downloads "Xcode_27.3.xip"
+          if (-not (Test-Path $metalInstaller)) { throw "Metal Developer Tools 6.2 asset was not downloaded from Ports/Tools." }
+          if (-not (Test-Path $xip)) { throw "Xcode 27.3 XIP asset was not downloaded from Ports/Tools." }
+
+          # The Ports asset is an executable archive; unpack it without launching an interactive installer.
+          $metalOut = Join-Path $tools "metal-package"
+          New-Item -ItemType Directory -Force -Path $metalOut | Out-Null
+          7z x $metalInstaller "-o$metalOut" -y | Out-Host
+          $metalExe = Get-ChildItem $metalOut -Filter "metal.exe" -File -Recurse | Select-Object -First 1
+          $metallibExe = Get-ChildItem $metalOut -Filter "metallib.exe" -File -Recurse | Select-Object -First 1
+          if (-not $metalExe -or -not $metallibExe) {
+            throw "Could not unpack metal.exe and metallib.exe from the Ports Metal Developer Tools asset. The asset may require its vendor installer; no interactive installer was launched."
+          }
+          $metalRoot = $metalExe.Directory.Parent.FullName
+
+          # Extract only iPhoneOS.sdk from Xcode; do not expand the full Xcode application.
+          python win/sdk/extract_xip.py $xip $sdkOut
+          $iosSdk = Get-ChildItem $sdkOut -Directory -Filter "iPhoneOS*.sdk" | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $iosSdk) { throw "Xcode 27.3 extraction did not produce an iPhoneOS*.sdk folder." }
+
+          # Build the SPIRV-Cross CLI from its upstream source; LLVM and zstd were installed in the disk-preflight step.
+          $spirvSource = Join-Path $tools "SPIRV-Cross"
+          git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Cross.git $spirvSource
+          cmake -S $spirvSource -B (Join-Path $spirvSource "build") -DSPIRV_CROSS_CLI=ON -DSPIRV_CROSS_ENABLE_TESTS=OFF
+          cmake --build (Join-Path $spirvSource "build") --config Release --target spirv-cross
+          $spirvExe = Get-ChildItem (Join-Path $spirvSource "build") -Filter "spirv-cross.exe" -File -Recurse | Where-Object FullName -Match "\\Release\\" | Select-Object -First 1
+          if (-not $spirvExe) { $spirvExe = Get-ChildItem (Join-Path $spirvSource "build") -Filter "spirv-cross.exe" -File -Recurse | Select-Object -First 1 }
+          if (-not $spirvExe) { throw "SPIRV-Cross CLI build did not produce spirv-cross.exe." }
+
+          $llvm = Join-Path $env:ProgramFiles "LLVM"
+          $zstd = (Get-Command zstd.exe -ErrorAction Stop).Source
           $cfg = @{
-            llvm = (Join-Path $tools "llvm")
-            metal_tools = (Join-Path $tools "metal_tools")
-            ios_sdk = (Join-Path $tools "ios_sdk")
-            spirv_cross_dir = (Join-Path $tools "spirv_cross_dir")
-            zstd_dir = (Join-Path $tools "zstd_dir")
+            llvm = $llvm
+            metal_tools = $metalRoot
+            ios_sdk = $iosSdk.FullName
+            spirv_cross_dir = $spirvExe.DirectoryName
+            zstd_dir = (Split-Path $zstd -Parent)
             bundle_prefix = "org.nxnativewindows"
           } | ConvertTo-Json
           Set-Content -Path "win/toolchain.json" -Value $cfg -Encoding utf8
+          Remove-Item $xip -Force
           python win/doctor.py
 
       - name: Install Python build dependencies
