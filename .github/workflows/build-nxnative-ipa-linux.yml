@@ -100,7 +100,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/nxw-venv"
           "$RUNNER_TEMP/nxw-venv/bin/python" -m pip install --upgrade pip
           "$RUNNER_TEMP/nxw-venv/bin/python" -m pip install \
-            lz4 capstone fonttools pillow backports.zstd
+            lz4 capstone fonttools pillow
           echo "$RUNNER_TEMP/nxw-venv/bin" >> "$GITHUB_PATH"
           df -h
 
