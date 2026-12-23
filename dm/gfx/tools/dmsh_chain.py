@@ -100,7 +100,25 @@ def xlate_source_sha():   # same convention as dmsh_xlate --source-sha: the embe
 
 def check_tools():
     want = dict(l.rstrip('\n').split('\t', 1) for l in open(LOCK) if '\t' in l and not l.startswith('#'))
-    now = tools_now(); bad = [f'{k}: lock {want.get(k)} / actual {v}' for k, v in now.items() if want.get(k) != v]
+    now = tools_now()
+    # The lock's spirv-cross fingerprint is the committed universal macOS binary. Windows and Linux
+    # necessarily have different executable bytes, so validate their CLI against the exact upstream
+    # tag and commit pinned by spirv_cross_bin/build.sh instead of comparing unlike platform binaries.
+    bad = [f'{k}: lock {want.get(k)} / actual {v}' for k, v in now.items()
+           if want.get(k) != v and not (k == 'spirv-cross' and sys.platform != 'darwin')]
+    if sys.platform != 'darwin':
+        pin = {}
+        for line in open(os.path.join(HERE, 'spirv_cross_bin/build.sh'), encoding='utf-8'):
+            if line.startswith(('TAG=', 'COMMIT=')):
+                key, value = line.split('=', 1)
+                pin[key] = value.split('#', 1)[0].strip()
+        try:
+            r = subprocess.run([SPIRV_CROSS, '--revision'], capture_output=True, text=True, timeout=30)
+            revision = r.stdout + r.stderr
+            if r.returncode or not pin.get('TAG') or not pin.get('COMMIT') or pin['TAG'] not in revision or pin['COMMIT'] not in revision:
+                bad.append(f'spirv-cross is not the pinned build ({pin.get("TAG")} / {pin.get("COMMIT")}): {revision.strip() or "no revision output"}')
+        except (OSError, subprocess.SubprocessError) as e:
+            bad.append(f'could not verify the pinned spirv-cross revision: {e}')
     if now['xlate_source'] != xlate_source_sha(): bad.append(f'the translator was not built from the in-repo source: embedded source {now["xlate_source"]} / in repo {xlate_source_sha()} (rebuild dmsh_xlate)')
     return bad
 
