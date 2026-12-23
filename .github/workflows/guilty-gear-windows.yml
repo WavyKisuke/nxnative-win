@@ -64,7 +64,7 @@ jobs:
           )) {
             if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue }
           }
-          choco install 7zip zstd llvm -y --no-progress
+          choco install 7zip llvm -y --no-progress
           Get-PSDrive -Name C | Format-List
 
       - name: Set up Python and .NET
@@ -82,6 +82,18 @@ jobs:
           $downloads = Join-Path $env:RUNNER_TEMP "nxw-downloads"
           $sdkOut = Join-Path $env:GITHUB_WORKSPACE "win/sdk/out"
           New-Item -ItemType Directory -Force -Path $tools,$downloads,$sdkOut | Out-Null
+
+          # Install zstd from its official GitHub release; Chocolatey has no package named "zstd".
+          $zstdZip = Join-Path $downloads "zstd-windows.zip"
+          gh release download --repo facebook/zstd --pattern "*win64.zip" --dir $downloads
+          $zstdArchive = Get-ChildItem $downloads -Filter "*win64.zip" | Select-Object -First 1
+          if (-not $zstdArchive) { throw "Could not download the official Windows zstd release archive." }
+          $zstdOut = Join-Path $tools "zstd"
+          New-Item -ItemType Directory -Force -Path $zstdOut | Out-Null
+          7z x $zstdArchive.FullName "-o$zstdOut" -y | Out-Host
+          $zstdExe = Get-ChildItem $zstdOut -Filter "zstd.exe" -File -Recurse | Select-Object -First 1
+          if (-not $zstdExe) { throw "The official zstd archive did not contain zstd.exe." }
+          $zstdExe.DirectoryName | Out-File $env:GITHUB_PATH -Append -Encoding utf8
 
           gh release download Tools --repo WavyKisuke/Ports --pattern "Metal_Developer_Tools6.2Windows.exe" --pattern "Xcode_27.3.xip" --dir $downloads
           $metalInstaller = Join-Path $downloads "Metal_Developer_Tools6.2Windows.exe"
@@ -115,7 +127,7 @@ jobs:
           if (-not $spirvExe) { throw "SPIRV-Cross CLI build did not produce spirv-cross.exe." }
 
           $llvm = Join-Path $env:ProgramFiles "LLVM"
-          $zstd = (Get-Command zstd.exe -ErrorAction Stop).Source
+          $zstd = $zstdExe.FullName
           $cfg = @{
             llvm = $llvm
             metal_tools = $metalRoot
