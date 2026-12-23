@@ -1,0 +1,159 @@
+name: Guilty Gear Strive — Windows IPA Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      prepared_build_tag:
+        description: "Prepared game release in WavyKisuke/Ports"
+        required: true
+        type: string
+        default: "universal-game-50936440830-1"
+      title_id:
+        description: "Guilty Gear Strive title ID"
+        required: true
+        type: string
+        default: "0100AB401F136000"
+      package_version:
+        description: "Game package version"
+        required: true
+        type: string
+        default: "v524288"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: guilty-gear-windows-ipa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Guilty Gear IPA (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ secrets.PORTS_TOKEN }}
+      TITLE_ID: ${{ inputs.title_id }}
+      PACKAGE_VERSION: ${{ inputs.package_version }}
+      PREPARED_TAG: ${{ inputs.prepared_build_tag }}
+
+    steps:
+      - name: Checkout NXNative Windows
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Check required secrets
+        shell: pwsh
+        run: |
+          if (-not $env:GH_TOKEN) { throw "Missing PORTS_TOKEN secret with read access to WavyKisuke/Ports." }
+          if (-not "${{ secrets.PROD_KEYS }}") { throw "Missing PROD_KEYS secret. Store the contents of your own prod.keys file as a repository secret." }
+          if (-not "${{ secrets.NXW_TOOLCHAIN_URL }}") { throw "Missing NXW_TOOLCHAIN_URL secret. It must be a direct HTTPS download URL for the prepared Windows NXNative toolchain ZIP (LLVM, Metal Developer Tools for Windows, iPhoneOS SDK, spirv-cross and zstd)." }
+
+      - name: Free Windows runner disk space
+        shell: pwsh
+        run: |
+          Get-PSDrive -Name C | Format-List
+          foreach ($p in @(
+            "C:\\hostedtoolcache\\windows\\Python",
+            "C:\\Program Files\\Microsoft Visual Studio\\Shared\\Anaconda3_2024.10",
+            "C:\\Program Files\\Microsoft Visual Studio\\Shared\\Anaconda3_2023.09",
+            "C:\\Program Files\\Android",
+            "C:\\Program Files\\Docker"
+          )) {
+            if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue }
+          }
+          choco install 7zip zstd -y --no-progress
+          Get-PSDrive -Name C | Format-List
+
+      - name: Set up Python and .NET
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Download and install Windows NXNative toolchain
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP "nxw-tools"
+          New-Item -ItemType Directory -Force -Path $tools | Out-Null
+          Invoke-WebRequest -Uri "${{ secrets.NXW_TOOLCHAIN_URL }}" -OutFile (Join-Path $env:RUNNER_TEMP "nxw-toolchain.zip")
+          7z x (Join-Path $env:RUNNER_TEMP "nxw-toolchain.zip") "-o$tools" -y | Out-Host
+          $required = @(
+            (Join-Path $tools "llvm"),
+            (Join-Path $tools "metal_tools"),
+            (Join-Path $tools "ios_sdk"),
+            (Join-Path $tools "spirv_cross_dir"),
+            (Join-Path $tools "zstd_dir")
+          )
+          foreach ($p in $required) { if (-not (Test-Path $p)) { throw "Toolchain ZIP is missing expected directory: $p" } }
+          $cfg = @{
+            llvm = (Join-Path $tools "llvm")
+            metal_tools = (Join-Path $tools "metal_tools")
+            ios_sdk = (Join-Path $tools "ios_sdk")
+            spirv_cross_dir = (Join-Path $tools "spirv_cross_dir")
+            zstd_dir = (Join-Path $tools "zstd_dir")
+            bundle_prefix = "org.nxnativewindows"
+          } | ConvertTo-Json
+          Set-Content -Path "win/toolchain.json" -Value $cfg -Encoding utf8
+          python win/doctor.py
+
+      - name: Install Python build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install lz4 capstone fonttools pillow "backports.zstd; python_version < '3.14'"
+
+      - name: Download prepared Guilty Gear game build
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw "GitHub CLI is not available on this runner." }
+          $download = Join-Path $env:RUNNER_TEMP "prepared"
+          New-Item -ItemType Directory -Force -Path $download | Out-Null
+          gh release download "$env:PREPARED_TAG" --repo WavyKisuke/Ports --pattern "Universal-Game-build.tar.zst.part-*" --dir $download
+          $parts = Get-ChildItem $download -Filter "Universal-Game-build.tar.zst.part-*" | Sort-Object Name
+          if ($parts.Count -lt 1) { throw "No prepared archive parts were found in Ports release $env:PREPARED_TAG." }
+          $archive = Join-Path $download "Universal-Game-build.tar.zst"
+          $out = [System.IO.File]::Create($archive)
+          try { foreach ($part in $parts) { $s = [System.IO.File]::OpenRead($part.FullName); try { $s.CopyTo($out) } finally { $s.Dispose() } } }
+          finally { $out.Dispose() }
+          zstd -t $archive
+          zstd -d -f $archive -o (Join-Path $download "Universal-Game-build.tar")
+          7z x (Join-Path $download "Universal-Game-build.tar") "-o$download\stage" -y | Out-Host
+          $inputDir = Get-ChildItem (Join-Path $download "stage") -Directory -Recurse | Where-Object Name -eq "${env:TITLE_ID}_input" | Select-Object -First 1
+          if (-not $inputDir) { throw "Prepared archive does not contain ${env:TITLE_ID}_input. Check that the Ports tag matches this game." }
+          $buildDir = Get-ChildItem (Join-Path $download "stage") -Directory -Recurse | Where-Object Name -eq "${env:TITLE_ID}_build" | Select-Object -First 1
+          if (-not $buildDir) { throw "Prepared archive does not contain ${env:TITLE_ID}_build." }
+          "GAME_INPUT=$($inputDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "GAME_BUILD=$($buildDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem $inputDir.FullName -File | Select-Object Name,Length | Format-Table -AutoSize
+          Get-PSDrive -Name C | Format-List
+
+      - name: Write prod.keys
+        shell: pwsh
+        run: |
+          $keys = Join-Path $env:RUNNER_TEMP "prod.keys"
+          [System.IO.File]::WriteAllText($keys, "${{ secrets.PROD_KEYS }}", [System.Text.UTF8Encoding]::new($false))
+          "PROD_KEYS_PATH=$keys" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build unsigned iOS IPA
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "output"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          python win/build_ipa_windows.py "$env:GAME_INPUT" -k "$env:PROD_KEYS_PATH" --package "$env:PACKAGE_VERSION" --platform ios --gpu none --allow-other-metal --romfs separate --keep-extracted --out (Join-Path $out "Guilty-Gear-Strive-USA.ipa")
+          if (-not (Test-Path (Join-Path $out "Guilty-Gear-Strive-USA.ipa"))) { throw "IPA builder finished without producing the expected IPA." }
+
+      - name: Upload IPA and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Guilty-Gear-Strive-USA-Windows
+          path: |
+            ${{ runner.temp }}/output/Guilty-Gear-Strive-USA.ipa
+            ${{ runner.temp }}/prepared/stage/**/logs/**
+          if-no-files-found: warn
+          retention-days: 30
