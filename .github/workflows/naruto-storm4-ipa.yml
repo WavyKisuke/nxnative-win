@@ -8,6 +8,11 @@ on:
         required: true
         type: string
         default: "universal-game-51322196591-1"
+      title_id:
+        description: "Naruto Storm 4 title ID"
+        required: true
+        type: string
+        default: "010084D00CF5E000"
       package_version:
         description: "Game package version (base game: v0)"
         required: true
@@ -37,8 +42,10 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 360
     env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
       GH_TOKEN: ${{ secrets.PORTS_TOKEN }}
-      TITLE_ID: "010084D00CF5E000"
+      TITLE_ID: ${{ inputs.title_id }}
       PACKAGE_VERSION: ${{ inputs.package_version }}
       PREPARED_TAG: ${{ inputs.prepared_build_tag }}
       OUTPUT_MODE: ${{ inputs.output_mode }}
