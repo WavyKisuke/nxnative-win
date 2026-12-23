@@ -122,7 +122,13 @@ jobs:
           if (-not $iosSdk) { throw "Xcode 27.3 extraction did not produce an iPhoneOS*.sdk folder." }
 
           $spirvSource = Join-Path $tools "SPIRV-Cross"
-          git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Cross.git $spirvSource
+          $spirvTag = "vulkan-sdk-1.4.363.0"
+          $spirvCommit = "f11ba9f0b21ba8fc15153d50a2a1ae31ab1cf8f7"
+          git clone --depth 1 --branch $spirvTag https://github.com/KhronosGroup/SPIRV-Cross.git $spirvSource
+          $actualSpirvCommit = (git -C $spirvSource rev-parse HEAD).Trim()
+          if ($actualSpirvCommit -ne $spirvCommit) {
+            throw "SPIRV-Cross $spirvTag resolved to $actualSpirvCommit, expected pinned commit $spirvCommit."
+          }
           cmake -S $spirvSource -B (Join-Path $spirvSource "build") -DSPIRV_CROSS_CLI=ON -DSPIRV_CROSS_ENABLE_TESTS=OFF
           cmake --build (Join-Path $spirvSource "build") --config Release --target spirv-cross
           $spirvExe = Get-ChildItem (Join-Path $spirvSource "build") -Filter "spirv-cross.exe" -File -Recurse | Where-Object FullName -Match "\\Release\\" | Select-Object -First 1
