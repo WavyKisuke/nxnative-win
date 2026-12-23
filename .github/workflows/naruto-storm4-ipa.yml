@@ -165,21 +165,10 @@ jobs:
           zstd -t $archive
           zstd -d -f $archive -o (Join-Path $download "Universal-Game-build.tar")
           7z x (Join-Path $download "Universal-Game-build.tar") "-o$download\stage" -y | Out-Host
-          $stageDir = Join-Path $download "stage"
-          $inputDirs = @(Get-ChildItem $stageDir -Directory -Recurse | Where-Object Name -like "*_input")
-          if ($inputDirs.Count -ne 1) {
-            $found = (Get-ChildItem $stageDir -Directory -Recurse | Select-Object -ExpandProperty FullName) -join ", "
-            throw "Expected exactly one *_input folder in the prepared archive, found $($inputDirs.Count). Folders found: $found"
-          }
-          $inputDir = $inputDirs[0]
-          $gamePrefix = $inputDir.Name.Substring(0, $inputDir.Name.Length - "_input".Length)
-          $buildName = "${gamePrefix}_build"
-          $buildDirs = @(Get-ChildItem $stageDir -Directory -Recurse | Where-Object Name -eq $buildName)
-          if ($buildDirs.Count -ne 1) {
-            throw "Expected exactly one matching $buildName folder for $($inputDir.Name), found $($buildDirs.Count)."
-          }
-          $buildDir = $buildDirs[0]
-          Write-Host "Using prepared game folders: $($inputDir.Name) and $($buildDir.Name)"
+          $inputDir = Get-ChildItem (Join-Path $download "stage") -Directory -Recurse | Where-Object Name -eq "${env:TITLE_ID}_input" | Select-Object -First 1
+          if (-not $inputDir) { throw "Prepared archive does not contain ${env:TITLE_ID}_input. Check that the Ports tag is Naruto Storm 4." }
+          $buildDir = Get-ChildItem (Join-Path $download "stage") -Directory -Recurse | Where-Object Name -eq "${env:TITLE_ID}_build" | Select-Object -First 1
+          if (-not $buildDir) { throw "Prepared archive does not contain ${env:TITLE_ID}_build." }
           "GAME_INPUT=$($inputDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "GAME_BUILD=$($buildDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           Get-ChildItem $inputDir.FullName -File | Select-Object Name,Length | Format-Table -AutoSize
