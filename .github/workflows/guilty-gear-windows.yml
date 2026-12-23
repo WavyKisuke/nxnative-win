@@ -176,25 +176,33 @@ jobs:
             throw "Expected $buildName directly inside $stageDir so the upstream builder can reuse it; found $($buildDir.FullName)."
           }
 
-          # The prepared release contains the reusable extraction in <title>_build,
-          # including the original packages under <title>_build\nsp. Put those
-          # packages beside the existing build folder: this is the layout the
-          # upstream builder expects, and it will reuse extract\<version> when
-          # its RomFS marker is present.
-          $nspDir = Join-Path $buildDir.FullName "nsp"
-          if (-not (Test-Path $nspDir -PathType Container)) {
-            throw "Prepared build is missing its nsp folder: $nspDir"
-          }
-          $packages = @(Get-ChildItem $nspDir -File | Where-Object Extension -in @(".nsp", ".xci", ".nsz", ".xcz"))
+          # Prepared archives may place the original package beside _build,
+          # under _build, or in another nested directory. Discover it from the
+          # complete extracted archive instead of assuming a fixed nsp folder.
+          $packageExtensions = @(".nsp", ".xci", ".nsz", ".xcz")
+          $packages = @(Get-ChildItem $stageDir -File -Recurse |
+            Where-Object { $packageExtensions -contains $_.Extension.ToLowerInvariant() })
           if ($packages.Count -lt 1) {
-            $found = (Get-ChildItem $buildDir.FullName -File -Recurse | Select-Object -ExpandProperty FullName) -join ", "
-            throw "No NSP/XCI/NSZ/XCZ packages were found in $nspDir. Files in prepared build: $found"
+            $found = (Get-ChildItem $stageDir -File -Recurse |
+              Select-Object -ExpandProperty FullName) -join "`n"
+            throw "Prepared archive contains $buildName but no NSP/XCI/NSZ/XCZ package anywhere under $stageDir. Files found:`n$found"
           }
           foreach ($package in $packages) {
+            # The upstream builder expects package files in GAME_INPUT, beside
+            # the existing <title>_build folder. Leave root-level files in place.
+            if ($package.Directory.FullName -eq $stageDir) { continue }
             $destination = Join-Path $stageDir $package.Name
-            if (Test-Path $destination) { throw "Refusing to overwrite an existing prepared package: $destination" }
+            if (Test-Path $destination) {
+              throw "Package destination already exists; refusing to overwrite: $destination (source: $($package.FullName))"
+            }
             Move-Item -LiteralPath $package.FullName -Destination $destination
           }
+          $rootPackages = @(Get-ChildItem $stageDir -File |
+            Where-Object { $packageExtensions -contains $_.Extension.ToLowerInvariant() })
+          if ($rootPackages.Count -lt 1) {
+            throw "Package discovery succeeded but no game package was staged beside $buildName."
+          }
+          Write-Host "Staged $($rootPackages.Count) game package(s) beside $buildName."
 
           # Release the two large temporary archives only after extraction and
           # package discovery succeeded; keep the prepared build/extract tree.
