@@ -1,0 +1,288 @@
+name: Build NXNative IPA (Linux)
+
+on:
+  workflow_dispatch:
+    inputs:
+      prepared_build_tag:
+        description: "Prepared game release tag in WavyKisuke/Ports"
+        required: true
+        type: string
+        default: "universal-game-50936440830-1"
+      title_id:
+        description: "Game Title ID (e.g., 0100AB401F136000)"
+        required: true
+        type: string
+        default: "0100AB401F136000"
+      package_version:
+        description: "Game package version (e.g., v524288 or v0)"
+        required: true
+        type: string
+        default: "v524288"
+      output_name:
+        description: "Output IPA filename (without .ipa)"
+        required: true
+        type: string
+        default: "Guilty-Gear-Strive-USA"
+      output_mode:
+        description: "Artifacts to keep (both, ipa-only, img-only)"
+        required: true
+        type: choice
+        default: "both"
+        options:
+          - both
+          - ipa-only
+          - img-only
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: nxnative-linux-ipa-${{ inputs.title_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build IPA on Ubuntu (Wine + Native Toolchain)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      WINEDEBUG: "-all"
+      GH_TOKEN: ${{ secrets.PORTS_TOKEN }}
+      TITLE_ID: ${{ inputs.title_id }}
+      PACKAGE_VERSION: ${{ inputs.package_version }}
+      PREPARED_TAG: ${{ inputs.prepared_build_tag }}
+      OUTPUT_NAME: ${{ inputs.output_name }}
+      OUTPUT_MODE: ${{ inputs.output_mode }}
+      PROD_KEYS_CONTENT: ${{ secrets.PROD_KEYS }}
+
+    steps:
+      - name: Checkout NXNativeWindows
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Check required secrets and runner disk
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::Missing PORTS_TOKEN secret with read access to WavyKisuke/Ports."
+            exit 1
+          fi
+          if [ -z "${PROD_KEYS_CONTENT:-}" ]; then
+            echo "::error::Missing PROD_KEYS secret."
+            exit 1
+          fi
+          if ! command -v gh >/dev/null 2>&1; then
+            echo "::error::GitHub CLI (gh) is not available."
+            exit 1
+          fi
+          echo "Runner disk before setup:"
+          df -h
+          FREE_GB=$(df -BG "$RUNNER_TEMP" | awk 'NR==2 {gsub("G","",$4); print $4}')
+          if [ "${FREE_GB:-0}" -lt 18 ]; then
+            echo "::error::Less than 18 GB free before downloading the Xcode SDK and prepared game archive."
+            exit 1
+          fi
+
+      - name: Install Linux toolchain, Wine, and Python dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm spirv-cross glslang-tools \
+            wine64 wine32:i386 p7zip-full zstd cpio
+          python3 -m venv "$RUNNER_TEMP/nxw-venv"
+          "$RUNNER_TEMP/nxw-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/nxw-venv/bin/python" -m pip install \
+            lz4 capstone fonttools pillow backports.zstd
+          echo "$RUNNER_TEMP/nxw-venv/bin" >> "$GITHUB_PATH"
+          df -h
+
+      - name: Set up Apple iOS SDK and Metal tools (via Wine)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="$RUNNER_TEMP/nxw-tools"
+          DOWNLOADS_DIR="$RUNNER_TEMP/nxw-downloads"
+          SDK_OUT="$GITHUB_WORKSPACE/win/sdk/out"
+          BIN_WRAP="$TOOLS_DIR/bin"
+          mkdir -p "$TOOLS_DIR" "$DOWNLOADS_DIR" "$SDK_OUT" "$BIN_WRAP"
+
+          gh release download Tools --repo WavyKisuke/Ports \
+            --pattern "Metal_Developer_Tools6.2Windows.exe" \
+            --pattern "Xcode_27.3.xip" \
+            --dir "$DOWNLOADS_DIR"
+
+          METAL_INSTALLER="$DOWNLOADS_DIR/Metal_Developer_Tools6.2Windows.exe"
+          XIP_FILE="$DOWNLOADS_DIR/Xcode_27.3.xip"
+          if [ ! -s "$METAL_INSTALLER" ] || [ ! -s "$XIP_FILE" ]; then
+            echo "::error::The Tools release is missing the required Metal installer or Xcode XIP."
+            exit 1
+          fi
+
+          METAL_OUT="$TOOLS_DIR/metal-package"
+          mkdir -p "$METAL_OUT"
+          7z x "$METAL_INSTALLER" "-o$METAL_OUT" -y
+
+          METAL_EXE=$(find "$METAL_OUT" -type f -name "metal.exe" -print -quit)
+          METALLIB_EXE=$(find "$METAL_OUT" -type f -name "metallib.exe" -print -quit)
+          if [ -z "$METAL_EXE" ] || [ -z "$METALLIB_EXE" ]; then
+            echo "::error::Could not unpack metal.exe and metallib.exe from Metal Developer Tools."
+            exit 1
+          fi
+
+          export WINEPREFIX="$TOOLS_DIR/wineprefix"
+          wineboot --init
+          echo "WINEPREFIX=$WINEPREFIX" >> "$GITHUB_ENV"
+
+          cat > "$BIN_WRAP/metal" <<EOF
+          #!/usr/bin/env bash
+          exec wine64 "$METAL_EXE" "\$@"
+          EOF
+          cat > "$BIN_WRAP/metallib" <<EOF
+          #!/usr/bin/env bash
+          exec wine64 "$METALLIB_EXE" "\$@"
+          EOF
+          chmod +x "$BIN_WRAP/metal" "$BIN_WRAP/metallib"
+          echo "$BIN_WRAP" >> "$GITHUB_PATH"
+
+          python3 win/sdk/extract_xip.py "$XIP_FILE" "$SDK_OUT"
+          IOS_SDK=$(find "$SDK_OUT" -maxdepth 1 -type d -name "iPhoneOS*.sdk" | sort -r | head -n 1)
+          if [ -z "$IOS_SDK" ]; then
+            echo "::error::Xcode extraction did not produce an iPhoneOS*.sdk folder."
+            exit 1
+          fi
+          echo "IOS_SDK=$IOS_SDK" >> "$GITHUB_ENV"
+
+          rm -f "$XIP_FILE" "$METAL_INSTALLER"
+          df -h
+
+      - name: Download and stage prepared game build
+        shell: bash
+        run: |
+          set -euo pipefail
+          DOWNLOAD_DIR="$RUNNER_TEMP/prepared"
+          STAGE_DIR="$DOWNLOAD_DIR/stage"
+          mkdir -p "$DOWNLOAD_DIR" "$STAGE_DIR"
+
+          gh release download "$PREPARED_TAG" --repo WavyKisuke/Ports \
+            --pattern "Universal-Game-build.tar.zst.part-*" \
+            --dir "$DOWNLOAD_DIR"
+
+          shopt -s nullglob
+          PARTS=("$DOWNLOAD_DIR"/Universal-Game-build.tar.zst.part-*)
+          if [ "${#PARTS[@]}" -eq 0 ]; then
+            echo "::error::No Universal-Game-build.tar.zst.part-* files found in release $PREPARED_TAG."
+            exit 1
+          fi
+          printf '%s\n' "${PARTS[@]}" | sort -V | while IFS= read -r part; do cat "$part"; done > "$DOWNLOAD_DIR/Universal-Game-build.tar.zst"
+          rm -f "${PARTS[@]}"
+
+          ARCHIVE="$DOWNLOAD_DIR/Universal-Game-build.tar.zst"
+          zstd -t "$ARCHIVE"
+          zstd -d -c "$ARCHIVE" | tar -xf - -C "$STAGE_DIR"
+          rm -f "$ARCHIVE"
+
+          BUILD_DIR="$STAGE_DIR/${TITLE_ID}_build"
+          if [ ! -d "$BUILD_DIR" ]; then
+            echo "::error::Expected $BUILD_DIR in extracted archive. Archive contents:"
+            find "$STAGE_DIR" -maxdepth 3 -print | head -n 250
+            exit 1
+          fi
+
+          # The package may be stored in a nested folder, not only in <title>_build/nsp.
+          mapfile -d '' PACKAGES < <(find "$STAGE_DIR" -type f \
+            \( -iname "*.nsp" -o -iname "*.xci" -o -iname "*.nsz" -o -iname "*.xcz" \) -print0)
+          if [ "${#PACKAGES[@]}" -eq 0 ]; then
+            echo "::error::No NSP/XCI/NSZ/XCZ package was included in prepared release $PREPARED_TAG."
+            echo "Files found in the extracted archive:"
+            find "$STAGE_DIR" -type f -print | head -n 250
+            exit 1
+          fi
+
+          for package in "${PACKAGES[@]}"; do
+            if [ "$(dirname "$package")" != "$STAGE_DIR" ]; then
+              target="$STAGE_DIR/$(basename "$package")"
+              if [ -e "$target" ]; then
+                echo "::error::Package staging collision: $target"
+                exit 1
+              fi
+              mv "$package" "$target"
+            fi
+          done
+
+          echo "GAME_INPUT=$STAGE_DIR" >> "$GITHUB_ENV"
+          echo "GAME_BUILD=$BUILD_DIR" >> "$GITHUB_ENV"
+          echo "Staged game packages:"
+          find "$STAGE_DIR" -maxdepth 1 -type f \( -iname "*.nsp" -o -iname "*.xci" -o -iname "*.nsz" -o -iname "*.xcz" \) -printf '%f (%s bytes)\n'
+          df -h
+
+      - name: Write prod.keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYS_PATH="$RUNNER_TEMP/prod.keys"
+          printf "%s" "$PROD_KEYS_CONTENT" > "$KEYS_PATH"
+          chmod 600 "$KEYS_PATH"
+          echo "PROD_KEYS_PATH=$KEYS_PATH" >> "$GITHUB_ENV"
+
+      - name: Build unsigned iOS IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/output"
+          mkdir -p "$OUT_DIR"
+          IPA_PATH="$OUT_DIR/${OUTPUT_NAME}.ipa"
+
+          SDKROOT="$IOS_SDK" python3 scripts/build_ipa_from_nsp.py "$GAME_INPUT" \
+            -k "$PROD_KEYS_PATH" \
+            --package "$PACKAGE_VERSION" \
+            --platform ios \
+            --gpu none \
+            --allow-other-metal \
+            --romfs separate \
+            --keep-extracted \
+            --out "$IPA_PATH"
+
+          ROMFS_IMG=$(find "$GAME_BUILD" -type f -name "RomFS.img" -print -quit)
+          if [ -n "$ROMFS_IMG" ]; then
+            cp "$ROMFS_IMG" "$OUT_DIR/${OUTPUT_NAME}-RomFS.img"
+          fi
+
+          case "$OUTPUT_MODE" in
+            both) ;;
+            ipa-only) rm -f "$OUT_DIR/${OUTPUT_NAME}-RomFS.img" ;;
+            img-only) rm -f "$IPA_PATH" ;;
+            *) echo "::error::Unsupported output mode: $OUTPUT_MODE"; exit 1 ;;
+          esac
+
+          if [ "$OUTPUT_MODE" = "both" ] && [ ! -f "$IPA_PATH" ]; then
+            echo "::error::IPA output was not created."
+            exit 1
+          fi
+          if [ "$OUTPUT_MODE" = "ipa-only" ] && [ ! -f "$IPA_PATH" ]; then
+            echo "::error::IPA output was not created."
+            exit 1
+          fi
+          if [ "$OUTPUT_MODE" = "img-only" ] && [ ! -f "$OUT_DIR/${OUTPUT_NAME}-RomFS.img" ]; then
+            echo "::error::RomFS.img output was not created."
+            exit 1
+          fi
+          ls -lh "$OUT_DIR"
+
+      - name: Upload IPA and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.output_name }}-Linux
+          path: |
+            ${{ runner.temp }}/output/
+            ${{ runner.temp }}/prepared/stage/**/logs/**
+          if-no-files-found: warn
+          retention-days: 30
