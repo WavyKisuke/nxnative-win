@@ -163,23 +163,44 @@ jobs:
           zstd -d -f $archive -o (Join-Path $download "Universal-Game-build.tar")
           7z x (Join-Path $download "Universal-Game-build.tar") "-o$download\stage" -y | Out-Host
           $stageDir = Join-Path $download "stage"
-          $inputDirs = @(Get-ChildItem $stageDir -Directory -Recurse | Where-Object Name -like "*_input")
-          if ($inputDirs.Count -ne 1) {
-            $found = (Get-ChildItem $stageDir -Directory -Recurse | Select-Object -ExpandProperty FullName) -join ", "
-            throw "Expected exactly one *_input folder in the prepared archive, found $($inputDirs.Count). Folders found: $found"
-          }
-          $inputDir = $inputDirs[0]
-          $gamePrefix = $inputDir.Name.Substring(0, $inputDir.Name.Length - "_input".Length)
-          $buildName = "${gamePrefix}_build"
+          $buildName = "${env:TITLE_ID}_build"
           $buildDirs = @(Get-ChildItem $stageDir -Directory -Recurse | Where-Object Name -eq $buildName)
           if ($buildDirs.Count -ne 1) {
-            throw "Expected exactly one matching $buildName folder for $($inputDir.Name), found $($buildDirs.Count)."
+            $found = (Get-ChildItem $stageDir -Directory -Recurse | Select-Object -ExpandProperty FullName) -join ", "
+            throw "Expected exactly one $buildName folder for title ID $env:TITLE_ID, found $($buildDirs.Count). Folders found: $found"
           }
           $buildDir = $buildDirs[0]
-          Write-Host "Using prepared game folders: $($inputDir.Name) and $($buildDir.Name)"
-          "GAME_INPUT=$($inputDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+          # The prepared release contains the reusable extraction in <title>_build,
+          # including the original packages under <title>_build\nsp. Put those
+          # packages beside the existing build folder: this is the layout the
+          # upstream builder expects, and it will reuse extract\<version> when
+          # its RomFS marker is present.
+          $nspDir = Join-Path $buildDir.FullName "nsp"
+          if (-not (Test-Path $nspDir -PathType Container)) {
+            throw "Prepared build is missing its nsp folder: $nspDir"
+          }
+          $packages = @(Get-ChildItem $nspDir -File | Where-Object Extension -in @(".nsp", ".xci", ".nsz", ".xcz"))
+          if ($packages.Count -lt 1) {
+            $found = (Get-ChildItem $buildDir.FullName -File -Recurse | Select-Object -ExpandProperty FullName) -join ", "
+            throw "No NSP/XCI/NSZ/XCZ packages were found in $nspDir. Files in prepared build: $found"
+          }
+          foreach ($package in $packages) {
+            $destination = Join-Path $stageDir $package.Name
+            if (Test-Path $destination) { throw "Refusing to overwrite an existing prepared package: $destination" }
+            Move-Item -LiteralPath $package.FullName -Destination $destination
+          }
+
+          # Release the two large temporary archives only after extraction and
+          # package discovery succeeded; keep the prepared build/extract tree.
+          $tar = Join-Path $download "Universal-Game-build.tar"
+          Remove-Item -LiteralPath $archive, $tar -Force
+          Write-Host "Using prepared package directory: $stageDir"
+          Write-Host "Reusing prepared build folder: $($buildDir.FullName)"
+          "GAME_INPUT=$stageDir" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "GAME_BUILD=$($buildDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          Get-ChildItem $inputDir.FullName -File | Select-Object Name,Length | Format-Table -AutoSize
+          Get-ChildItem $stageDir -File | Where-Object Extension -in @(".nsp", ".xci", ".nsz", ".xcz") | Select-Object Name,Length | Format-Table -AutoSize
+          Get-ChildItem $buildDir.FullName -Force | Select-Object Mode,Name,Length | Format-Table -AutoSize
           Get-PSDrive -Name C | Format-List
 
       - name: Write prod.keys
