@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       prepared_build_tag:
-        description: "Prepared game release tag in WavyKisuke/Ports"
+        description: "Ports release tag containing both <title>_build and <title>_input with original NSP/XCI packages"
         required: true
         type: string
         default: "universal-game-50936440830-1"
@@ -196,13 +196,21 @@ jobs:
             exit 1
           fi
 
-          # The package may be stored in a nested folder, not only in <title>_build/nsp.
-          mapfile -d '' PACKAGES < <(find "$STAGE_DIR" -type f \
+          # New prepared releases include the original packages in <title>_input.
+          # Older tags may contain only the extracted _build tree and cannot be
+          # consumed by build_ipa_from_nsp.py, which scans packages before reusing extract/.
+          INPUT_DIR="$STAGE_DIR/${TITLE_ID}_input"
+          if [ ! -d "$INPUT_DIR" ]; then
+            echo "::error::Prepared release $PREPARED_TAG is missing ${TITLE_ID}_input; it is an older extracted-only archive."
+            echo "::error::Create a fresh release with WavyKisuke/WavyPorts -> Universal Game Linux + macOS IPA and RomFS IMG (build_source=prepare, output_mode=prepare-only), then use its new tag."
+            find "$STAGE_DIR" -maxdepth 3 -print | head -n 250
+            exit 1
+          fi
+          mapfile -d '' PACKAGES < <(find "$INPUT_DIR" -type f \
             \( -iname "*.nsp" -o -iname "*.xci" -o -iname "*.nsz" -o -iname "*.xcz" \) -print0)
           if [ "${#PACKAGES[@]}" -eq 0 ]; then
-            echo "::error::No NSP/XCI/NSZ/XCZ package was included in prepared release $PREPARED_TAG."
-            echo "Files found in the extracted archive:"
-            find "$STAGE_DIR" -type f -print | head -n 250
+            echo "::error::${INPUT_DIR} exists but contains no NSP/XCI/NSZ/XCZ package."
+            find "$INPUT_DIR" -type f -print | head -n 250
             exit 1
           fi
 
