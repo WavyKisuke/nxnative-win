@@ -1,0 +1,202 @@
+name: Naruto Storm 4 — Windows IPA and RomFS Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      prepared_build_tag:
+        description: "Prepared Naruto Storm 4 release in WavyKisuke/Ports"
+        required: true
+        type: string
+        default: "universal-game-51322196591-1"
+      package_version:
+        description: "Game package version (base game: v0)"
+        required: true
+        type: string
+        default: "v0"
+      output_mode:
+        description: "Files to keep in the artifact"
+        required: true
+        type: choice
+        options:
+          - ipa-and-img
+          - ipa-only
+          - img-only
+        default: ipa-and-img
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: naruto-storm4-windows-ipa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Naruto Storm 4 IPA (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ secrets.PORTS_TOKEN }}
+      TITLE_ID: "010084D00CF5E000"
+      PACKAGE_VERSION: ${{ inputs.package_version }}
+      PREPARED_TAG: ${{ inputs.prepared_build_tag }}
+      OUTPUT_MODE: ${{ inputs.output_mode }}
+      PROD_KEYS_CONTENT: ${{ secrets.PROD_KEYS }}
+
+    steps:
+      - name: Checkout NXNative Windows
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Check required secrets
+        shell: pwsh
+        run: |
+          if (-not $env:GH_TOKEN) { throw "Missing PORTS_TOKEN secret with read access to WavyKisuke/Ports." }
+          if (-not $env:PROD_KEYS_CONTENT) { throw "Missing PROD_KEYS secret. Store the contents of your own prod.keys file as a repository secret." }
+
+      - name: Free Windows runner disk space and install base tools
+        shell: pwsh
+        run: |
+          Get-PSDrive -Name C | Format-List
+          foreach ($p in @(
+            "C:\hostedtoolcache\windows\Python",
+            "C:\Program Files\Microsoft Visual Studio\Shared\Anaconda3_2024.10",
+            "C:\Program Files\Microsoft Visual Studio\Shared\Anaconda3_2023.09",
+            "C:\Program Files\Android",
+            "C:\Program Files\Docker"
+          )) {
+            if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue }
+          }
+          choco install 7zip zstd llvm -y --no-progress
+          Get-PSDrive -Name C | Format-List
+
+      - name: Set up Python and .NET
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Download Apple tools from Ports Tools release
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP "nxw-tools"
+          $downloads = Join-Path $env:RUNNER_TEMP "nxw-downloads"
+          $sdkOut = Join-Path $env:GITHUB_WORKSPACE "win/sdk/out"
+          New-Item -ItemType Directory -Force -Path $tools,$downloads,$sdkOut | Out-Null
+
+          gh release download Tools --repo WavyKisuke/Ports --pattern "Metal_Developer_Tools6.2Windows.exe" --pattern "Xcode_27.3.xip" --dir $downloads
+          $metalInstaller = Join-Path $downloads "Metal_Developer_Tools6.2Windows.exe"
+          $xip = Join-Path $downloads "Xcode_27.3.xip"
+          if (-not (Test-Path $metalInstaller)) { throw "Metal Developer Tools 6.2 asset was not downloaded from Ports/Tools." }
+          if (-not (Test-Path $xip)) { throw "Xcode 27.3 XIP asset was not downloaded from Ports/Tools." }
+
+          $metalOut = Join-Path $tools "metal-package"
+          New-Item -ItemType Directory -Force -Path $metalOut | Out-Null
+          7z x $metalInstaller "-o$metalOut" -y | Out-Host
+          $metalExe = Get-ChildItem $metalOut -Filter "metal.exe" -File -Recurse | Select-Object -First 1
+          $metallibExe = Get-ChildItem $metalOut -Filter "metallib.exe" -File -Recurse | Select-Object -First 1
+          if (-not $metalExe -or -not $metallibExe) {
+            throw "Could not unpack metal.exe and metallib.exe from the Ports Metal Developer Tools asset."
+          }
+          $metalRoot = $metalExe.Directory.Parent.FullName
+
+          python win/sdk/extract_xip.py $xip $sdkOut
+          $iosSdk = Get-ChildItem $sdkOut -Directory -Filter "iPhoneOS*.sdk" | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $iosSdk) { throw "Xcode 27.3 extraction did not produce an iPhoneOS*.sdk folder." }
+
+          $spirvSource = Join-Path $tools "SPIRV-Cross"
+          git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Cross.git $spirvSource
+          cmake -S $spirvSource -B (Join-Path $spirvSource "build") -DSPIRV_CROSS_CLI=ON -DSPIRV_CROSS_ENABLE_TESTS=OFF
+          cmake --build (Join-Path $spirvSource "build") --config Release --target spirv-cross
+          $spirvExe = Get-ChildItem (Join-Path $spirvSource "build") -Filter "spirv-cross.exe" -File -Recurse | Where-Object FullName -Match "\\Release\\" | Select-Object -First 1
+          if (-not $spirvExe) { $spirvExe = Get-ChildItem (Join-Path $spirvSource "build") -Filter "spirv-cross.exe" -File -Recurse | Select-Object -First 1 }
+          if (-not $spirvExe) { throw "SPIRV-Cross CLI build did not produce spirv-cross.exe." }
+
+          $llvm = Join-Path $env:ProgramFiles "LLVM"
+          $zstd = (Get-Command zstd.exe -ErrorAction Stop).Source
+          $cfg = @{
+            llvm = $llvm
+            metal_tools = $metalRoot
+            ios_sdk = $iosSdk.FullName
+            spirv_cross_dir = $spirvExe.DirectoryName
+            zstd_dir = (Split-Path $zstd -Parent)
+            bundle_prefix = "org.nxnativewindows"
+          } | ConvertTo-Json
+          Set-Content -Path "win/toolchain.json" -Value $cfg -Encoding utf8
+          Remove-Item $xip -Force
+          python win/doctor.py
+
+      - name: Install Python build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install lz4 capstone fonttools pillow "backports.zstd; python_version < '3.14'"
+
+      - name: Download prepared Naruto Storm 4 game build
+        shell: pwsh
+        run: |
+          $download = Join-Path $env:RUNNER_TEMP "prepared"
+          New-Item -ItemType Directory -Force -Path $download | Out-Null
+          gh release download "$env:PREPARED_TAG" --repo WavyKisuke/Ports --pattern "Universal-Game-build.tar.zst.part-*" --dir $download
+          $parts = Get-ChildItem $download -Filter "Universal-Game-build.tar.zst.part-*" | Sort-Object Name
+          if ($parts.Count -lt 1) { throw "No prepared archive parts were found in Ports release $env:PREPARED_TAG." }
+          $archive = Join-Path $download "Universal-Game-build.tar.zst"
+          $out = [System.IO.File]::Create($archive)
+          try {
+            foreach ($part in $parts) {
+              $stream = [System.IO.File]::OpenRead($part.FullName)
+              try { $stream.CopyTo($out) } finally { $stream.Dispose() }
+            }
+          } finally { $out.Dispose() }
+          zstd -t $archive
+          zstd -d -f $archive -o (Join-Path $download "Universal-Game-build.tar")
+          7z x (Join-Path $download "Universal-Game-build.tar") "-o$download\stage" -y | Out-Host
+          $inputDir = Get-ChildItem (Join-Path $download "stage") -Directory -Recurse | Where-Object Name -eq "${env:TITLE_ID}_input" | Select-Object -First 1
+          if (-not $inputDir) { throw "Prepared archive does not contain ${env:TITLE_ID}_input. Check that the Ports tag is Naruto Storm 4." }
+          $buildDir = Get-ChildItem (Join-Path $download "stage") -Directory -Recurse | Where-Object Name -eq "${env:TITLE_ID}_build" | Select-Object -First 1
+          if (-not $buildDir) { throw "Prepared archive does not contain ${env:TITLE_ID}_build." }
+          "GAME_INPUT=$($inputDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "GAME_BUILD=$($buildDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem $inputDir.FullName -File | Select-Object Name,Length | Format-Table -AutoSize
+          Get-PSDrive -Name C | Format-List
+
+      - name: Write prod.keys
+        shell: pwsh
+        run: |
+          $keys = Join-Path $env:RUNNER_TEMP "prod.keys"
+          [System.IO.File]::WriteAllText($keys, $env:PROD_KEYS_CONTENT, [System.Text.UTF8Encoding]::new($false))
+          "PROD_KEYS_PATH=$keys" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build Naruto Storm 4 IPA and separate RomFS image
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "output"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          python win/build_ipa_windows.py "$env:GAME_INPUT" -k "$env:PROD_KEYS_PATH" --package "$env:PACKAGE_VERSION" --platform ios --gpu none --allow-other-metal --romfs separate --keep-extracted --out (Join-Path $out "Naruto-Storm-4-USA.ipa")
+          if (-not (Test-Path (Join-Path $out "Naruto-Storm-4-USA.ipa"))) { throw "IPA builder finished without producing the expected IPA." }
+
+          $romfs = Get-ChildItem $env:GAME_BUILD -Filter "RomFS.img" -File -Recurse | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $romfs) { throw "The separate RomFS image was not found under the prepared game build directory." }
+          Copy-Item $romfs.FullName (Join-Path $out "Naruto-Storm-4-USA-RomFS.img")
+
+          if ($env:OUTPUT_MODE -eq "ipa-only") {
+            Remove-Item (Join-Path $out "Naruto-Storm-4-USA-RomFS.img") -Force
+          } elseif ($env:OUTPUT_MODE -eq "img-only") {
+            Remove-Item (Join-Path $out "Naruto-Storm-4-USA.ipa") -Force
+          }
+          Get-ChildItem $out | Select-Object Name,Length | Format-Table -AutoSize
+
+      - name: Upload Naruto Storm 4 outputs and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Naruto-Storm-4-USA-Windows
+          path: |
+            ${{ runner.temp }}/output/*
+            ${{ runner.temp }}/prepared/stage/**/logs/**
+          if-no-files-found: warn
+          retention-days: 30
