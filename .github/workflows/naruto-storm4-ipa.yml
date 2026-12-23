@@ -162,11 +162,59 @@ jobs:
       - name: Download prepared Naruto Storm 4 game build
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $download = Join-Path $env:RUNNER_TEMP "prepared"
           New-Item -ItemType Directory -Force -Path $download | Out-Null
-          gh release download "$env:PREPARED_TAG" --repo WavyKisuke/Ports --pattern "Universal-Game-build.tar.zst.part-*" --dir $download
-          $parts = Get-ChildItem $download -Filter "Universal-Game-build.tar.zst.part-*" | Sort-Object Name
-          if ($parts.Count -lt 1) { throw "No prepared archive parts were found in Ports release $env:PREPARED_TAG." }
+
+          # Read the release manifest so every split asset can be downloaded and
+          # checked independently. A successful gh command alone is not enough:
+          # interrupted HTTP/2 transfers have previously left truncated parts.
+          $releaseJson = gh api "repos/WavyKisuke/Ports/releases/tags/$env:PREPARED_TAG"
+          if ($LASTEXITCODE -ne 0) { throw "Could not read Ports release metadata for $env:PREPARED_TAG." }
+          $release = $releaseJson | ConvertFrom-Json
+          $assets = @($release.assets | Where-Object { $_.name -like "Universal-Game-build.tar.zst.part-*" } | Sort-Object name)
+          if ($assets.Count -lt 1) { throw "Ports release $env:PREPARED_TAG has no prepared archive parts." }
+
+          foreach ($asset in $assets) {
+            if (-not $asset.digest -or $asset.digest -notmatch "^sha256:([0-9a-fA-F]{64})$") {
+              throw "Release asset $($asset.name) has no valid SHA-256 digest in the GitHub release manifest."
+            }
+            $expectedHash = $Matches[1].ToLowerInvariant()
+            $partPath = Join-Path $download $asset.name
+            $verified = $false
+
+            for ($attempt = 1; $attempt -le 3 -and -not $verified; $attempt++) {
+              if (Test-Path $partPath) { Remove-Item $partPath -Force }
+              Write-Host "Downloading $($asset.name), attempt $attempt of 3 (expected $($asset.size) bytes)."
+              try {
+                & gh release download "$env:PREPARED_TAG" --repo WavyKisuke/Ports --pattern $asset.name --dir $download --clobber
+                if ($LASTEXITCODE -ne 0) { throw "gh release download exited with code $LASTEXITCODE." }
+                if (-not (Test-Path $partPath)) { throw "Download did not create $($asset.name)." }
+
+                $actualSize = (Get-Item $partPath).Length
+                if ($actualSize -ne [int64]$asset.size) {
+                  throw "Size mismatch for $($asset.name): got $actualSize bytes; expected $($asset.size)."
+                }
+                $actualHash = (Get-FileHash -LiteralPath $partPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actualHash -ne $expectedHash) {
+                  throw "SHA-256 mismatch for $($asset.name): got $actualHash; expected $expectedHash."
+                }
+                $verified = $true
+                Write-Host "Verified $($asset.name)."
+              } catch {
+                Write-Warning "Attempt $attempt failed for $($asset.name): $($_.Exception.Message)"
+                if (Test-Path $partPath) { Remove-Item $partPath -Force }
+                if ($attempt -eq 3) { throw "Could not download and verify $($asset.name) after 3 attempts." }
+                Start-Sleep -Seconds (10 * $attempt)
+              }
+            }
+          }
+
+          $parts = @(Get-ChildItem $download -Filter "Universal-Game-build.tar.zst.part-*" -File | Sort-Object Name)
+          if ($parts.Count -ne $assets.Count) {
+            throw "Downloaded part count ($($parts.Count)) does not match release manifest count ($($assets.Count))."
+          }
+
           $archive = Join-Path $download "Universal-Game-build.tar.zst"
           $out = [System.IO.File]::Create($archive)
           try {
@@ -175,13 +223,23 @@ jobs:
               try { $stream.CopyTo($out) } finally { $stream.Dispose() }
             }
           } finally { $out.Dispose() }
-          zstd -t $archive
-          zstd -d -f $archive -o (Join-Path $download "Universal-Game-build.tar")
-          7z x (Join-Path $download "Universal-Game-build.tar") "-o$download\stage" -y | Out-Host
-          $inputDir = Get-ChildItem (Join-Path $download "stage") -Directory -Recurse | Where-Object Name -eq "${env:TITLE_ID}_input" | Select-Object -First 1
-          if (-not $inputDir) { throw "Prepared archive does not contain ${env:TITLE_ID}_input. Check that the Ports tag is Naruto Storm 4." }
-          $buildDir = Get-ChildItem (Join-Path $download "stage") -Directory -Recurse | Where-Object Name -eq "${env:TITLE_ID}_build" | Select-Object -First 1
-          if (-not $buildDir) { throw "Prepared archive does not contain ${env:TITLE_ID}_build." }
+
+          & zstd -t $archive
+          if ($LASTEXITCODE -ne 0) { throw "Reassembled prepared archive failed zstd integrity validation (exit $LASTEXITCODE)." }
+
+          $tar = Join-Path $download "Universal-Game-build.tar"
+          & zstd -d -f $archive -o $tar
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tar)) { throw "Could not decompress the verified prepared archive." }
+
+          $stage = Join-Path $download "stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          & 7z x $tar "-o$stage" -y
+          if ($LASTEXITCODE -ne 0) { throw "7-Zip extraction failed with exit code $LASTEXITCODE." }
+
+          $inputDir = Get-ChildItem $stage -Directory -Recurse | Where-Object Name -eq "${env:TITLE_ID}_input" | Select-Object -First 1
+          if (-not $inputDir) { throw "Verified prepared archive does not contain ${env:TITLE_ID}_input. Check that the selected Ports tag matches Naruto Storm 4." }
+          $buildDir = Get-ChildItem $stage -Directory -Recurse | Where-Object Name -eq "${env:TITLE_ID}_build" | Select-Object -First 1
+          if (-not $buildDir) { throw "Verified prepared archive does not contain ${env:TITLE_ID}_build." }
           "GAME_INPUT=$($inputDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "GAME_BUILD=$($buildDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           Get-ChildItem $inputDir.FullName -File | Select-Object Name,Length | Format-Table -AutoSize
