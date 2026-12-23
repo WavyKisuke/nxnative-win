@@ -138,16 +138,16 @@ jobs:
           fi
 
           export WINEPREFIX="$TOOLS_DIR/wineprefix"
-          wineboot --init
+          wine wineboot --init
           echo "WINEPREFIX=$WINEPREFIX" >> "$GITHUB_ENV"
 
           cat > "$BIN_WRAP/metal" <<EOF
           #!/usr/bin/env bash
-          exec wine64 "$METAL_EXE" "\$@"
+          exec wine "$METAL_EXE" "\$@"
           EOF
           cat > "$BIN_WRAP/metallib" <<EOF
           #!/usr/bin/env bash
-          exec wine64 "$METALLIB_EXE" "\$@"
+          exec wine "$METALLIB_EXE" "\$@"
           EOF
           chmod +x "$BIN_WRAP/metal" "$BIN_WRAP/metallib"
           echo "$BIN_WRAP" >> "$GITHUB_PATH"
