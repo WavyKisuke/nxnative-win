@@ -33,6 +33,8 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 360
     env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
       GH_TOKEN: ${{ secrets.PORTS_TOKEN }}
       TITLE_ID: ${{ inputs.title_id }}
       PACKAGE_VERSION: ${{ inputs.package_version }}
@@ -170,6 +172,9 @@ jobs:
             throw "Expected exactly one $buildName folder for title ID $env:TITLE_ID, found $($buildDirs.Count). Folders found: $found"
           }
           $buildDir = $buildDirs[0]
+          if ($buildDir.Parent.FullName -ne $stageDir) {
+            throw "Expected $buildName directly inside $stageDir so the upstream builder can reuse it; found $($buildDir.FullName)."
+          }
 
           # The prepared release contains the reusable extraction in <title>_build,
           # including the original packages under <title>_build\nsp. Put those
