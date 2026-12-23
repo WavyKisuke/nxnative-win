@@ -75,6 +75,12 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
+      - name: Install Python build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install lz4 capstone fonttools pillow "backports.zstd; python_version < '3.14'"
+
       - name: Download Apple tools from Ports Tools release
         shell: pwsh
         run: |
@@ -139,12 +145,6 @@ jobs:
           Set-Content -Path "win/toolchain.json" -Value $cfg -Encoding utf8
           Remove-Item $xip -Force
           python win/doctor.py
-
-      - name: Install Python build dependencies
-        shell: pwsh
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install lz4 capstone fonttools pillow "backports.zstd; python_version < '3.14'"
 
       - name: Download prepared Guilty Gear game build
         shell: pwsh
