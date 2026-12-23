@@ -69,7 +69,7 @@ jobs:
           )) {
             if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue }
           }
-          choco install 7zip zstd llvm -y --no-progress
+          choco install 7zip llvm -y --no-progress
           Get-PSDrive -Name C | Format-List
 
       - name: Set up Python and .NET
@@ -80,6 +80,12 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
+      - name: Install Python build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install lz4 capstone fonttools pillow "backports.zstd; python_version < '3.14'"
+
       - name: Download Apple tools from Ports Tools release
         shell: pwsh
         run: |
@@ -87,6 +93,17 @@ jobs:
           $downloads = Join-Path $env:RUNNER_TEMP "nxw-downloads"
           $sdkOut = Join-Path $env:GITHUB_WORKSPACE "win/sdk/out"
           New-Item -ItemType Directory -Force -Path $tools,$downloads,$sdkOut | Out-Null
+
+          # Download the official Windows zstd binary; Chocolatey does not provide a reliable zstd package.
+          gh release download --repo facebook/zstd --pattern "*win64.zip" --dir $downloads
+          $zstdArchive = Get-ChildItem $downloads -Filter "*win64.zip" | Select-Object -First 1
+          if (-not $zstdArchive) { throw "Could not download the official Windows zstd release archive." }
+          $zstdOut = Join-Path $tools "zstd"
+          New-Item -ItemType Directory -Force -Path $zstdOut | Out-Null
+          7z x $zstdArchive.FullName "-o$zstdOut" -y | Out-Host
+          $zstdExe = Get-ChildItem $zstdOut -Filter "zstd.exe" -File -Recurse | Select-Object -First 1
+          if (-not $zstdExe) { throw "The official zstd archive did not contain zstd.exe." }
+          $zstdExe.DirectoryName | Out-File $env:GITHUB_PATH -Append -Encoding utf8
 
           gh release download Tools --repo WavyKisuke/Ports --pattern "Metal_Developer_Tools6.2Windows.exe" --pattern "Xcode_27.3.xip" --dir $downloads
           $metalInstaller = Join-Path $downloads "Metal_Developer_Tools6.2Windows.exe"
@@ -117,7 +134,7 @@ jobs:
           if (-not $spirvExe) { throw "SPIRV-Cross CLI build did not produce spirv-cross.exe." }
 
           $llvm = Join-Path $env:ProgramFiles "LLVM"
-          $zstd = (Get-Command zstd.exe -ErrorAction Stop).Source
+          $zstd = $zstdExe.FullName
           $cfg = @{
             llvm = $llvm
             metal_tools = $metalRoot
@@ -129,12 +146,6 @@ jobs:
           Set-Content -Path "win/toolchain.json" -Value $cfg -Encoding utf8
           Remove-Item $xip -Force
           python win/doctor.py
-
-      - name: Install Python build dependencies
-        shell: pwsh
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install lz4 capstone fonttools pillow "backports.zstd; python_version < '3.14'"
 
       - name: Download prepared Naruto Storm 4 game build
         shell: pwsh
