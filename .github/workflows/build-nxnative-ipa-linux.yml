@@ -7,7 +7,7 @@ on:
         description: "Ports release tag containing both <title>_build and <title>_input with original NSP/XCI packages"
         required: true
         type: string
-        default: "universal-game-50936440830-1"
+        default: ""
       title_id:
         description: "Game Title ID (e.g., 0100AB401F136000)"
         required: true
