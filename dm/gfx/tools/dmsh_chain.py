@@ -115,8 +115,10 @@ def check_tools():
         try:
             r = subprocess.run([SPIRV_CROSS, '--revision'], capture_output=True, text=True, timeout=30)
             revision = r.stdout + r.stderr
-            if r.returncode or not pin.get('TAG') or not pin.get('COMMIT') or pin['TAG'] not in revision or pin['COMMIT'] not in revision:
-                bad.append(f'spirv-cross is not the pinned build ({pin.get("TAG")} / {pin.get("COMMIT")}): {revision.strip() or "no revision output"}')
+            if r.returncode or not pin.get('COMMIT') or pin['COMMIT'] not in revision:
+                # --revision embeds the source commit, not the git tag name. The workflow/build script
+                # separately verifies that the tag resolves to this exact commit before compiling.
+                bad.append(f'spirv-cross is not built from the pinned commit ({pin.get("COMMIT")}): {revision.strip() or "no revision output"}')
         except (OSError, subprocess.SubprocessError) as e:
             bad.append(f'could not verify the pinned spirv-cross revision: {e}')
     if now['xlate_source'] != xlate_source_sha(): bad.append(f'the translator was not built from the in-repo source: embedded source {now["xlate_source"]} / in repo {xlate_source_sha()} (rebuild dmsh_xlate)')
