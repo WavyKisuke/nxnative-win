@@ -166,10 +166,105 @@ jobs:
           zstd -t $archive
           zstd -d -f $archive -o (Join-Path $download "Universal-Game-build.tar")
           7z x (Join-Path $download "Universal-Game-build.tar") "-o$download\stage" -y | Out-Host
-          $inputDir = Get-ChildItem (Join-Path $download "stage") -Directory -Recurse | Where-Object Name -eq "${env:TITLE_ID}_input" | Select-Object -First 1
-          if (-not $inputDir) { throw "Prepared archive does not contain ${env:TITLE_ID}_input. Check that the Ports tag is Naruto Storm 4." }
-          $buildDir = Get-ChildItem (Join-Path $download "stage") -Directory -Recurse | Where-Object Name -eq "${env:TITLE_ID}_build" | Select-Object -First 1
-          if (-not $buildDir) { throw "Prepared archive does not contain ${env:TITLE_ID}_build." }
+          # Prepared releases may use title-ID-prefixed or generic input/build directory names.
+          $stage = Join-Path $download "stage"
+          $dirs = @(Get-ChildItem $stage -Directory -Recurse)
+          Write-Host "Prepared archive directories:"
+          $dirs | ForEach-Object { Write-Host (" - " + $_.FullName) }
+
+          $inputMatches = @($dirs | Where-Object { $_.Name -match '(^|_)input          "GAME_INPUT=$($inputDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "GAME_BUILD=$($buildDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem $inputDir.FullName -File | Select-Object Name,Length | Format-Table -AutoSize
+          Get-PSDrive -Name C | Format-List
+
+      - name: Write prod.keys
+        shell: pwsh
+        run: |
+          $keys = Join-Path $env:RUNNER_TEMP "prod.keys"
+          [System.IO.File]::WriteAllText($keys, $env:PROD_KEYS_CONTENT, [System.Text.UTF8Encoding]::new($false))
+          "PROD_KEYS_PATH=$keys" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build Naruto Storm 4 IPA and separate RomFS image
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "output"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          python win/build_ipa_windows.py "$env:GAME_INPUT" -k "$env:PROD_KEYS_PATH" --package "$env:PACKAGE_VERSION" --platform ios --gpu none --allow-other-metal --romfs separate --keep-extracted --out (Join-Path $out "Naruto-Storm-4-USA.ipa")
+          if (-not (Test-Path (Join-Path $out "Naruto-Storm-4-USA.ipa"))) { throw "IPA builder finished without producing the expected IPA." }
+
+          $romfs = Get-ChildItem $env:GAME_BUILD -Filter "RomFS.img" -File -Recurse | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $romfs) { throw "The separate RomFS image was not found under the prepared game build directory." }
+          Copy-Item $romfs.FullName (Join-Path $out "Naruto-Storm-4-USA-RomFS.img")
+
+          if ($env:OUTPUT_MODE -eq "ipa-only") {
+            Remove-Item (Join-Path $out "Naruto-Storm-4-USA-RomFS.img") -Force
+          } elseif ($env:OUTPUT_MODE -eq "img-only") {
+            Remove-Item (Join-Path $out "Naruto-Storm-4-USA.ipa") -Force
+          }
+          Get-ChildItem $out | Select-Object Name,Length | Format-Table -AutoSize
+
+      - name: Upload Naruto Storm 4 outputs and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Naruto-Storm-4-USA-Windows
+          path: |
+            ${{ runner.temp }}/output/*
+            ${{ runner.temp }}/prepared/stage/**/logs/**
+          if-no-files-found: warn
+          retention-days: 30
+ })
+          $buildMatches = @($dirs | Where-Object { $_.Name -match '(^|_)build          "GAME_INPUT=$($inputDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "GAME_BUILD=$($buildDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem $inputDir.FullName -File | Select-Object Name,Length | Format-Table -AutoSize
+          Get-PSDrive -Name C | Format-List
+
+      - name: Write prod.keys
+        shell: pwsh
+        run: |
+          $keys = Join-Path $env:RUNNER_TEMP "prod.keys"
+          [System.IO.File]::WriteAllText($keys, $env:PROD_KEYS_CONTENT, [System.Text.UTF8Encoding]::new($false))
+          "PROD_KEYS_PATH=$keys" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build Naruto Storm 4 IPA and separate RomFS image
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "output"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          python win/build_ipa_windows.py "$env:GAME_INPUT" -k "$env:PROD_KEYS_PATH" --package "$env:PACKAGE_VERSION" --platform ios --gpu none --allow-other-metal --romfs separate --keep-extracted --out (Join-Path $out "Naruto-Storm-4-USA.ipa")
+          if (-not (Test-Path (Join-Path $out "Naruto-Storm-4-USA.ipa"))) { throw "IPA builder finished without producing the expected IPA." }
+
+          $romfs = Get-ChildItem $env:GAME_BUILD -Filter "RomFS.img" -File -Recurse | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $romfs) { throw "The separate RomFS image was not found under the prepared game build directory." }
+          Copy-Item $romfs.FullName (Join-Path $out "Naruto-Storm-4-USA-RomFS.img")
+
+          if ($env:OUTPUT_MODE -eq "ipa-only") {
+            Remove-Item (Join-Path $out "Naruto-Storm-4-USA-RomFS.img") -Force
+          } elseif ($env:OUTPUT_MODE -eq "img-only") {
+            Remove-Item (Join-Path $out "Naruto-Storm-4-USA.ipa") -Force
+          }
+          Get-ChildItem $out | Select-Object Name,Length | Format-Table -AutoSize
+
+      - name: Upload Naruto Storm 4 outputs and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Naruto-Storm-4-USA-Windows
+          path: |
+            ${{ runner.temp }}/output/*
+            ${{ runner.temp }}/prepared/stage/**/logs/**
+          if-no-files-found: warn
+          retention-days: 30
+ })
+          if ($inputMatches.Count -eq 0) { throw "Prepared archive has no *_input or input directory. See directory listing above." }
+          if ($buildMatches.Count -eq 0) { throw "Prepared archive has no *_build or build directory. See directory listing above." }
+
+          $inputDir = $inputMatches | Where-Object { $_.Name -ieq "${env:TITLE_ID}_input" } | Select-Object -First 1
+          if (-not $inputDir -and $inputMatches.Count -eq 1) { $inputDir = $inputMatches[0] }
+          $buildDir = $buildMatches | Where-Object { $_.Name -ieq "${env:TITLE_ID}_build" } | Select-Object -First 1
+          if (-not $buildDir -and $buildMatches.Count -eq 1) { $buildDir = $buildMatches[0] }
+
+          if (-not $inputDir -or -not $buildDir) { throw "Multiple possible input/build directories found; cannot safely choose. See directory listing above." }
           "GAME_INPUT=$($inputDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "GAME_BUILD=$($buildDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           Get-ChildItem $inputDir.FullName -File | Select-Object Name,Length | Format-Table -AutoSize
