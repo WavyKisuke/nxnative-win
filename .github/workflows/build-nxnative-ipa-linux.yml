@@ -96,7 +96,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang lld llvm spirv-cross glslang-tools \
-            wine64 wine32:i386 p7zip-full zstd cpio
+            wine wine64 wine32:i386 p7zip-full zstd cpio
           python3 -m venv "$RUNNER_TEMP/nxw-venv"
           "$RUNNER_TEMP/nxw-venv/bin/python" -m pip install --upgrade pip
           "$RUNNER_TEMP/nxw-venv/bin/python" -m pip install \
