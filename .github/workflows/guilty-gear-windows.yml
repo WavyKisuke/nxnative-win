@@ -37,6 +37,8 @@ jobs:
       TITLE_ID: ${{ inputs.title_id }}
       PACKAGE_VERSION: ${{ inputs.package_version }}
       PREPARED_TAG: ${{ inputs.prepared_build_tag }}
+      PROD_KEYS_CONTENT: ${{ secrets.PROD_KEYS }}
+      NXW_TOOLCHAIN_URL: ${{ secrets.NXW_TOOLCHAIN_URL }}
 
     steps:
       - name: Checkout NXNative Windows
@@ -48,8 +50,8 @@ jobs:
         shell: pwsh
         run: |
           if (-not $env:GH_TOKEN) { throw "Missing PORTS_TOKEN secret with read access to WavyKisuke/Ports." }
-          if (-not "${{ secrets.PROD_KEYS }}") { throw "Missing PROD_KEYS secret. Store the contents of your own prod.keys file as a repository secret." }
-          if (-not "${{ secrets.NXW_TOOLCHAIN_URL }}") { throw "Missing NXW_TOOLCHAIN_URL secret. It must be a direct HTTPS download URL for the prepared Windows NXNative toolchain ZIP (LLVM, Metal Developer Tools for Windows, iPhoneOS SDK, spirv-cross and zstd)." }
+          if (-not $env:PROD_KEYS_CONTENT) { throw "Missing PROD_KEYS secret. Store the contents of your own prod.keys file as a repository secret." }
+          if (-not $env:NXW_TOOLCHAIN_URL) { throw "Missing NXW_TOOLCHAIN_URL secret. It must be a direct HTTPS download URL for the prepared Windows NXNative toolchain ZIP (LLVM, Metal Developer Tools for Windows, iPhoneOS SDK, spirv-cross and zstd)." }
 
       - name: Free Windows runner disk space
         shell: pwsh
@@ -80,7 +82,7 @@ jobs:
         run: |
           $tools = Join-Path $env:RUNNER_TEMP "nxw-tools"
           New-Item -ItemType Directory -Force -Path $tools | Out-Null
-          Invoke-WebRequest -Uri "${{ secrets.NXW_TOOLCHAIN_URL }}" -OutFile (Join-Path $env:RUNNER_TEMP "nxw-toolchain.zip")
+          Invoke-WebRequest -Uri $env:NXW_TOOLCHAIN_URL -OutFile (Join-Path $env:RUNNER_TEMP "nxw-toolchain.zip")
           7z x (Join-Path $env:RUNNER_TEMP "nxw-toolchain.zip") "-o$tools" -y | Out-Host
           $required = @(
             (Join-Path $tools "llvm"),
@@ -136,7 +138,7 @@ jobs:
         shell: pwsh
         run: |
           $keys = Join-Path $env:RUNNER_TEMP "prod.keys"
-          [System.IO.File]::WriteAllText($keys, "${{ secrets.PROD_KEYS }}", [System.Text.UTF8Encoding]::new($false))
+          [System.IO.File]::WriteAllText($keys, $env:PROD_KEYS_CONTENT, [System.Text.UTF8Encoding]::new($false))
           "PROD_KEYS_PATH=$keys" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build unsigned iOS IPA
