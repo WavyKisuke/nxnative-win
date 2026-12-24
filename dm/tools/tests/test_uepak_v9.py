@@ -6,6 +6,7 @@ that byte set, a frozen memory-image index. Guilty Gear Strive's pak is
 version 9; before this it fell through the shader split as one 15.5 GB loose
 file at 0% and its inline LSLG shaders were never read.
 """
+import base64
 import hashlib
 import os
 from pathlib import Path
@@ -53,9 +54,9 @@ def data_section(files):
     return bytes(out), entries
 
 
-def footer(version, ioff, isz, frozen=0, methods=METHODS, enc=0):
+def footer(version, ioff, isz, frozen=0, methods=METHODS, enc=0, guid=bytes(16)):
     names = b''.join(m.encode().ljust(32, b'\0') for m in methods)
-    b = bytes(16) + bytes([enc]) + struct.pack('<IIQQ', uepak.PAK_MAGIC, version, ioff, isz) + bytes(20)
+    b = guid + bytes([enc]) + struct.pack('<IIQQ', uepak.PAK_MAGIC, version, ioff, isz) + bytes(20)
     if version == 9:
         b += bytes([frozen])
     return b + names
@@ -66,18 +67,22 @@ def fstr(s):
     return struct.pack('<i', len(b)) + b
 
 
-def legacy_pak(root, version=9, frozen=0, key=None):
+def fstr16(s):
+    return struct.pack('<i', -(len(s) + 1)) + (s + '\0').encode('utf-16-le')
+
+
+def legacy_pak(root, version=9, frozen=0, key=None, mount='../../../', mount_utf16=False, guid=bytes(16)):
     uexp = struct.pack('<i', len(zlib.compress(lslg_record()))) + zlib.compress(lslg_record())
     files = [('RED/Content/Mat.uexp', uexp, 0),
              ('Engine/GlobalShaderCache-GLSL_SWITCH.bin', lslg_record() * 3, 1)]
     data, entries = data_section(files)
-    index = fstr('../../../') + struct.pack('<i', len(entries))
+    index = (fstr16(mount) if mount_utf16 else fstr(mount)) + struct.pack('<i', len(entries))
     for name, off, size, raw, meth, blocks, bsz in entries:
         index += fstr(name) + entry_head(off, size, raw, meth, blocks, bsz=bsz)
     path = root / 'pakchunk0-Switch.pak'
     if key is not None:   # AES-256 ECB encrypted index, padded to a block (uepak.read_at reads the padded size, Pak slices it back)
         index = uepak._aes_ecb(key, index + bytes(-len(index) % 16), encrypt=True)
-    path.write_bytes(data + index + footer(version, len(data), len(index), frozen, enc=bool(key)))
+    path.write_bytes(data + index + footer(version, len(data), len(index), frozen, enc=bool(key), guid=guid))
     return path, files
 
 
@@ -224,7 +229,7 @@ class PakV9Tests(unittest.TestCase):
             path, files = make()
             with self.assertRaisesRegex(ValueError, 'index is encrypted and no key'):
                 uepak.Pak(str(path))
-            with self.assertRaisesRegex(ValueError, 'no window of main'):
+            with self.assertRaisesRegex(ValueError, 'no candidate key decrypts it'):
                 uepak.open_pak(str(path), [('main', bytes(4096), 0, 4096)])
             img = bytearray(4096); img[1024:1056] = key   # 4-aligned, in the read-only/data range given
             pk, source = uepak.open_pak(str(path), [('main', bytes(img), 0, len(img))])
@@ -261,6 +266,157 @@ class PakV9Tests(unittest.TestCase):
             shader_split.ue_inline_shaders = orig_inline
         self.assertEqual(sorted(label.rsplit('#', 1)[1] for label, _ in seen), sorted(n for n, _, _ in files))   # every file read through the encrypted index
 
+
+
+def adrp(rd, pc, target):
+    imm = ((target & ~0xFFF) - (pc & ~0xFFF)) >> 12
+    return 0x90000000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7FFFF) << 5) | rd
+
+
+def ldr_q(rt, rn, off):
+    return 0x3DC00000 | ((off // 16) << 10) | (rn << 5) | rt
+
+
+def str_q(rt, rn, off):
+    return 0x3D800000 | ((off // 16) << 10) | (rn << 5) | rt
+
+
+def stp_q(rt, rt2, rn, off=0):
+    return 0xAD000000 | (((off // 16) & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt
+
+
+def ldr_x(rt, rn, off):
+    return 0xF9400000 | ((off // 8) << 10) | (rn << 5) | rt
+
+
+def stp_x(rt, rt2, rn, off=0):
+    return 0xA9000000 | (((off // 8) & 0x7F) << 15) | (rt2 << 10) | (rn << 5) | rt
+
+
+def module_image(code, ro):
+    """(image, lo, hi): 0x1000 bytes of text holding code, then read-only/data holding ro at 0x1000."""
+    img = bytearray(0x1000 + len(ro))
+    for i, ins in enumerate(code):
+        struct.pack_into('<I', img, 4 * i, ins)
+    img[0x1000:] = ro
+    return bytes(img), 0x1000, len(img)
+
+
+def nso_file(path, text, ro, data):
+    """A minimal uncompressed NSO0 with three 0x1000 segments, as dm/tools/nso.py loads."""
+    segs = [text.ljust(0x1000, b'\0')[:0x1000], ro.ljust(0x1000, b'\0')[:0x1000], data.ljust(0x1000, b'\0')[:0x1000]]
+    head = bytearray(0x100)
+    head[:4] = b'NSO0'
+    for i, seg in enumerate(segs):
+        struct.pack_into('<III', head, 0x10 + 0x10 * i, 0x100 + 0x1000 * i, 0x1000 * i, len(seg))
+        struct.pack_into('<I', head, 0x60 + 4 * i, len(seg))
+    Path(path).write_bytes(bytes(head) + b''.join(segs))
+
+
+class EncryptedKeyForms(unittest.TestCase):
+    """Run #4: main was given and no contiguous window decrypted the index, so the key's other embedded forms are searched."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_aes_provider_self_test(self):
+        self.assertTrue(uepak.aes_provider())
+
+    def test_split_q_literals(self):
+        key = bytes(range(32, 64))
+        ro = bytearray(0x1000); ro[0x200:0x210] = key[:16]; ro[0x800:0x810] = key[16:]
+        code = [adrp(8, 0, 0x1200), ldr_q(0, 8, 0x200), adrp(9, 8, 0x1800), ldr_q(1, 9, 0x800), stp_q(0, 1, 0), 0xD65F03C0]
+        img, lo, hi = module_image(code, bytes(ro))
+        self.assertNotIn(key, img)   # no contiguous window holds it: run #4's shape
+        for make in (lambda: legacy_pak(self.root, version=9, key=key), lambda: frozen_pak(self.root, key=key)):
+            path, files = make()
+            pk, source = uepak.open_pak(str(path), [('main', img, lo, hi)])
+            self.assertIn('code literals', source)
+            self.assertNotIn(key.hex(), source)
+            self.assertEqual(sorted(pk.files), sorted(n for n, _, _ in files))
+            pk.f.close()
+
+    def test_separate_q_stores_through_alias(self):
+        key = bytes(range(64, 96))
+        ro = bytearray(0x1000); ro[0x100:0x110] = key[16:]; ro[0x300:0x310] = key[:16]
+        mov_x19_x0 = 0xAA0003E0 | 19
+        code = [mov_x19_x0, adrp(8, 4, 0x1100), ldr_q(0, 8, 0x100), str_q(0, 19, 16),
+                adrp(8, 16, 0x1300), ldr_q(0, 8, 0x300), str_q(0, 19, 0), 0xD65F03C0]
+        img, lo, hi = module_image(code, bytes(ro))
+        path, _ = legacy_pak(self.root, version=9, key=key)
+        pk, source = uepak.open_pak(str(path), [('main', img, lo, hi)])
+        self.assertIn('code literals', source)
+        pk.f.close()
+
+    def test_split_x_literals(self):
+        key = bytes(range(96, 128))
+        ro = bytearray(0x1000)
+        for i in range(4):
+            ro[0x100 + 0x100 * i:0x108 + 0x100 * i] = key[8 * i:8 * i + 8]
+        code = []
+        for i in range(4):
+            code += [adrp(8 + i, 8 * i, 0x1100 + 0x100 * i), ldr_x(12 + i, 8 + i, 0x100 + 0x100 * i)]
+        code += [stp_x(12, 13, 0, 0), stp_x(14, 15, 0, 16), 0xD65F03C0]
+        img, lo, hi = module_image(code, bytes(ro))
+        path, _ = legacy_pak(self.root, version=9, key=key)
+        pk, source = uepak.open_pak(str(path), [('main', img, lo, hi)])
+        self.assertIn('code literals', source)
+        pk.f.close()
+
+    def test_encoded_copies(self):
+        key = bytes(range(128, 160))
+        for encoded in (base64.b64encode(key), key.hex().encode(), key.hex().encode('utf-16-le'),
+                        base64.b64encode(key).decode().encode('utf-16-le')):
+            ro = bytearray(0x1000); ro[0x200:0x200 + len(encoded)] = encoded
+            img, lo, hi = module_image([0xD65F03C0], bytes(ro))
+            self.assertNotIn(key, img)
+            path, _ = legacy_pak(self.root, version=9, key=key)
+            pk, source = uepak.open_pak(str(path), [('main', img, lo, hi)])
+            self.assertIn('encoded copy', source)
+            self.assertNotIn(key.hex(), source)
+            pk.f.close()
+
+    def test_custom_and_utf16_mount(self):
+        key = bytes(range(160, 192))
+        img = bytearray(4096); img[1024:1056] = key
+        for kw in ({'mount': 'Game/Content/'}, {'mount': '../../../', 'mount_utf16': True}):
+            path, files = legacy_pak(self.root, version=9, key=key, **kw)
+            pk, source = uepak.open_pak(str(path), [('main', bytes(img), 0, len(img))])
+            self.assertIn('contiguous window', source)
+            self.assertEqual(sorted(pk.files), sorted(n for n, _, _ in files))
+            pk.f.close()
+
+    def test_nonzero_guid_diagnostic(self):
+        path, _ = legacy_pak(self.root, version=9, key=bytes(range(32)), guid=bytes(range(1, 17)))
+        self.assertIn('key GUID nonzero', uepak.pak_diagnostic(str(path)))
+
+    def test_sibling_module_key(self):
+        key = bytes(range(192, 224))
+        exefs = self.root / 'ExeFS'; exefs.mkdir()
+        nso_file(exefs / 'main', b'', b'', b'')
+        ro = bytearray(0x1000); ro[0x200:0x220] = key
+        nso_file(exefs / 'subsdk0', b'', bytes(ro), b'')
+        nso_file(exefs / 'sdk', b'', b'', b'')
+        path, files = legacy_pak(self.root, version=9, key=key)
+        pk, source = uepak.open_pak(str(path), [str(exefs / 'main')])
+        self.assertIn('AES key found in subsdk0', source)
+        self.assertEqual(sorted(pk.files), sorted(n for n, _, _ in files))
+        pk.f.close()
+
+    def test_failure_diagnostic_is_decisive_and_key_free(self):
+        key = bytes(range(224, 256))
+        path, _ = legacy_pak(self.root, version=9, key=key)
+        with self.assertRaises(ValueError) as cm:
+            uepak.open_pak(str(path), [('main', bytes(8192), 4096, 8192)])
+        msg = str(cm.exception)
+        for want in ('pak version 9', 'index encrypted', 'key GUID zero', 'Zlib', 'AES provider', 'self-test ok',
+                     'main image 8192 bytes', 'code literals 0', 'windows 0', 'encoded 0'):
+            self.assertIn(want, msg)
+        self.assertNotIn(key.hex(), msg)
 
 if __name__ == '__main__':
     unittest.main()
