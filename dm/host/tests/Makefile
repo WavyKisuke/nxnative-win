@@ -81,6 +81,10 @@ nro: $(B)/t_nro
 # Regenerated on every make (FORCE), by the host Makefile: a header from an older game.py lacks newer defines; game.py writes it only when it changes, so an unchanged header rebuilds no test
 $(GAME_H): FORCE
 	$(MAKE) -C .. game_profile GAME=$(GAME)
+$(B)/t_guest_as: t_guest_as.c ../guest_as.h | $(B)
+	$(CLANG) -O1 -Wall -Werror -o $@ t_guest_as.c
+run: $(B)/t_guest_as
+	$(B)/t_guest_as
 $(B)/t_heap_size: t_heap_size.c ../hle_svc.c ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -fsanitize=undefined -I.. $(GINC) -o $@ t_heap_size.c
 .PHONY: heap_size
