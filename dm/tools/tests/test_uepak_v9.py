@@ -7,6 +7,7 @@ version 9; before this it fell through the shader split as one 15.5 GB loose
 file at 0% and its inline LSLG shaders were never read.
 """
 import hashlib
+import os
 from pathlib import Path
 import struct
 import sys
@@ -52,9 +53,9 @@ def data_section(files):
     return bytes(out), entries
 
 
-def footer(version, ioff, isz, frozen=0, methods=METHODS):
+def footer(version, ioff, isz, frozen=0, methods=METHODS, enc=0):
     names = b''.join(m.encode().ljust(32, b'\0') for m in methods)
-    b = bytes(16) + b'\0' + struct.pack('<IIQQ', uepak.PAK_MAGIC, version, ioff, isz) + bytes(20)
+    b = bytes(16) + bytes([enc]) + struct.pack('<IIQQ', uepak.PAK_MAGIC, version, ioff, isz) + bytes(20)
     if version == 9:
         b += bytes([frozen])
     return b + names
@@ -65,7 +66,7 @@ def fstr(s):
     return struct.pack('<i', len(b)) + b
 
 
-def legacy_pak(root, version=9, frozen=0):
+def legacy_pak(root, version=9, frozen=0, key=None):
     uexp = struct.pack('<i', len(zlib.compress(lslg_record()))) + zlib.compress(lslg_record())
     files = [('RED/Content/Mat.uexp', uexp, 0),
              ('Engine/GlobalShaderCache-GLSL_SWITCH.bin', lslg_record() * 3, 1)]
@@ -74,7 +75,9 @@ def legacy_pak(root, version=9, frozen=0):
     for name, off, size, raw, meth, blocks, bsz in entries:
         index += fstr(name) + entry_head(off, size, raw, meth, blocks, bsz=bsz)
     path = root / 'pakchunk0-Switch.pak'
-    path.write_bytes(data + index + footer(version, len(data), len(index), frozen))
+    if key is not None:   # AES-256 ECB encrypted index, padded to a block (uepak.read_at reads the padded size, Pak slices it back)
+        index = uepak._aes_ecb(key, index + bytes(-len(index) % 16), encrypt=True)
+    path.write_bytes(data + index + footer(version, len(data), len(index), frozen, enc=bool(key)))
     return path, files
 
 
@@ -118,7 +121,7 @@ class FrozenBuilder:
         return data_at
 
 
-def frozen_pak(root):
+def frozen_pak(root, key=None):
     uexp = struct.pack('<i', len(zlib.compress(lslg_record()))) + zlib.compress(lslg_record())
     files = [('RED/Content/Mat.uexp', uexp, 0),
              ('Engine/GlobalShaderCache-GLSL_SWITCH.bin', lslg_record() * 3, 1)]
@@ -149,7 +152,8 @@ def frozen_pak(root):
         struct.pack_into('<i', img.b, inner_at + 16, idx)
     index = bytes(img.b)
     path = root / 'pakchunk0-Switch.pak'
-    path.write_bytes(data + index + footer(9, len(data), len(index), frozen=1))
+    stored = uepak._aes_ecb(key, index + bytes(-len(index) % 16), encrypt=True) if key else index
+    path.write_bytes(data + stored + footer(9, len(data), len(index), frozen=1, enc=bool(key)))
     return path, files
 
 
@@ -212,6 +216,50 @@ class PakV9Tests(unittest.TestCase):
         path.write_bytes(bytes(b))
         with self.assertRaises(uepak.UnsupportedPak):
             uepak.Pak(str(path))
+
+    def test_v9_encrypted_index_key_from_main(self):
+        # Guilty Gear run #3: the v9 index is AES-encrypted; the key is embedded in main (uepak.find_key), never in the repo or a secret.
+        key = bytes(range(32))   # 32 distinct bytes, as find_key requires of a candidate window
+        for make in (lambda: legacy_pak(self.root, version=9, key=key), lambda: frozen_pak(self.root, key=key)):
+            path, files = make()
+            with self.assertRaisesRegex(ValueError, 'index is encrypted and no key'):
+                uepak.Pak(str(path))
+            with self.assertRaisesRegex(ValueError, 'no window of main'):
+                uepak.open_pak(str(path), [('main', bytes(4096), 0, 4096)])
+            img = bytearray(4096); img[1024:1056] = key   # 4-aligned, in the read-only/data range given
+            pk, source = uepak.open_pak(str(path), [('main', bytes(img), 0, len(img))])
+            self.assertIn('AES key found in main', source)
+            self.assertNotIn(key.hex(), source)
+            self.assertEqual(sorted(pk.files), sorted(n for n, _, _ in files))
+            self.assertEqual(pk.read(files[0][0]), files[0][1])
+            pk.f.close()
+            self.assertIn('index encrypted', uepak.pak_diagnostic(str(path)))
+
+    def test_shader_split_jobs_carry_the_key(self):
+        sys.path.insert(0, str(REPO / 'dm/tools'))
+        os.environ.setdefault('DM_GAME', '0100AB401F136000')
+        import shader_split
+        key = bytes(range(32, 64))
+        path, files = legacy_pak(self.root, version=9, key=key)
+        # ue_legacy_jobs takes main NSO paths; a synthetic NSO is out of scope here, so stub the image load it uses.
+        orig = uepak.nso_image
+        img = bytearray(4096); img[2048:2080] = key
+        uepak.nso_image = lambda main: (bytes(img), 0, len(img))
+        try:
+            jobs, taken = shader_split.ue_legacy_jobs([(str(path), 'RED/Content/Paks/pakchunk0-Switch.pak')], mains=['ExeFS/main'])
+        finally:
+            uepak.nso_image = orig
+        self.assertIn(str(path), taken)
+        self.assertTrue(jobs)
+        self.assertTrue(all(j[2][0] == shader_split.UE_LEGACY and j[2][2] == key for j in jobs))
+        seen = []
+        orig_inline = shader_split.ue_inline_shaders
+        shader_split.ue_inline_shaders = lambda d, label, out: seen.append((label, d))
+        try:
+            for j in jobs: shader_split.ue_legacy_shaders(str(path), 'RED/Content/Paks/pakchunk0-Switch.pak', j[2][1], [], j[2][2])
+        finally:
+            shader_split.ue_inline_shaders = orig_inline
+        self.assertEqual(sorted(label.rsplit('#', 1)[1] for label, _ in seen), sorted(n for n, _, _ in files))   # every file read through the encrypted index
 
 
 if __name__ == '__main__':
