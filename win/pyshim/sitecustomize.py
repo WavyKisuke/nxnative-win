@@ -45,26 +45,60 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
     class _NoLib:
         def __getattr__(self, name): raise AttributeError(f'{name} (no process-wide C library on Windows)')
     class _CCCrypt:
-        """CommonCrypto's CCCrypt (uepak.py decrypts Unreal pak indexes with AES-256 ECB through it) on Windows' CNG (bcrypt.dll): AES in ECB mode, decrypt and encrypt, no padding"""
+        """CommonCrypto's CCCrypt (uepak.py decrypts Unreal pak indexes with AES-256 ECB through it) on Windows' CNG (bcrypt.dll): AES in ECB mode, decrypt and
+        encrypt, no padding. The algorithm provider is opened once and reused: a pak key search tries many candidate keys, and opening a provider (and loading
+        bcrypt.dll) per candidate dominated it. Only the per-key object is created and destroyed per call"""
         restype = argtypes = None
+        _bc = _provider = None
+        @classmethod
+        def _bcrypt(cls):
+            if cls._bc is None:
+                bc = ctypes.WinDLL('bcrypt')
+                from ctypes import c_long, c_ulong, c_void_p, c_wchar_p, POINTER
+                bc.BCryptOpenAlgorithmProvider.restype = c_long
+                bc.BCryptOpenAlgorithmProvider.argtypes = [POINTER(c_void_p), c_wchar_p, c_wchar_p, c_ulong]
+                bc.BCryptSetProperty.restype = c_long
+                bc.BCryptSetProperty.argtypes = [c_void_p, c_wchar_p, c_void_p, c_ulong, c_ulong]
+                bc.BCryptGenerateSymmetricKey.restype = c_long
+                bc.BCryptGenerateSymmetricKey.argtypes = [c_void_p, POINTER(c_void_p), c_void_p, c_ulong, c_void_p, c_ulong, c_ulong]
+                for fn in (bc.BCryptEncrypt, bc.BCryptDecrypt):
+                    fn.restype = c_long
+                    fn.argtypes = [c_void_p, c_void_p, c_ulong, c_void_p, c_void_p, c_ulong, c_void_p, c_ulong, POINTER(c_ulong), c_ulong]
+                bc.BCryptDestroyKey.restype = c_long
+                bc.BCryptDestroyKey.argtypes = [c_void_p]
+                bc.BCryptCloseAlgorithmProvider.restype = c_long
+                bc.BCryptCloseAlgorithmProvider.argtypes = [c_void_p, c_ulong]
+                cls._bc = bc
+            if cls._provider is None:
+                from ctypes import byref, c_void_p, create_unicode_buffer
+                h = c_void_p()
+                if cls._bc.BCryptOpenAlgorithmProvider(byref(h), ctypes.c_wchar_p('AES'), None, 0): return None
+                mode = create_unicode_buffer('ChainingModeECB')
+                if cls._bc.BCryptSetProperty(h, ctypes.c_wchar_p('ChainingMode'), mode, ctypes.sizeof(mode), 0):
+                    cls._bc.BCryptCloseAlgorithmProvider(h, 0); return None
+                cls._provider = h
+            return cls._bc
         def __call__(self, op, alg, options, key, keylen, iv, data, datalen, out, outlen, moved):
             if alg != 0 or options not in (0, 2): return -4301   # kCCUnimplemented: only AES (0) in ECB mode (2), unpadded
-            from ctypes import wintypes, byref, c_void_p, c_ulong, create_unicode_buffer
-            bc = ctypes.WinDLL('bcrypt'); h = c_void_p(); hk = c_void_p(); res = c_ulong()
-            if bc.BCryptOpenAlgorithmProvider(byref(h), ctypes.c_wchar_p('AES'), None, 0): return -4300
+            bc = self._bcrypt()
+            if bc is None: return -4300
+            from ctypes import byref, c_ulong, c_void_p
+            def as_bytes(v, n):
+                if isinstance(v, (bytes, bytearray, memoryview)): return bytes(v)[:n]
+                return ctypes.string_at(v, n)   # an address, when the caller's argtypes converted the buffer
+            k = ctypes.create_string_buffer(as_bytes(key, keylen), keylen)
+            src = ctypes.create_string_buffer(as_bytes(data, datalen), datalen)
+            hk, res = c_void_p(), c_ulong()
+            if bc.BCryptGenerateSymmetricKey(self._provider, byref(hk), None, 0, k, keylen, 0): return -4300
             try:
-                mode = create_unicode_buffer('ChainingModeECB')
-                bc.BCryptSetProperty(h, ctypes.c_wchar_p('ChainingMode'), mode, ctypes.sizeof(mode), 0)
-                k = bytes(key)[:keylen]
-                if bc.BCryptGenerateSymmetricKey(h, byref(hk), None, 0, k, len(k), 0): return -4300
-                src = bytes(data)[:datalen]
                 fn = bc.BCryptDecrypt if op == 1 else bc.BCryptEncrypt
-                if fn(hk, src, len(src), None, None, 0, out, outlen, byref(res), 0): return -4300
-                moved._obj.value = res.value if hasattr(moved, '_obj') else res.value
-                return 0
+                if fn(hk, src, datalen, None, None, 0, out, outlen, byref(res), 0): return -4300
             finally:
-                if hk: bc.BCryptDestroyKey(hk)
-                bc.BCryptCloseAlgorithmProvider(h, 0)
+                bc.BCryptDestroyKey(hk)
+            target = getattr(moved, '_obj', None)
+            if target is None: target = getattr(moved, 'contents', None)
+            if target is not None: target.value = res.value
+            return 0
     class _LibSystem:
         CCCrypt = _CCCrypt()
     _CDLL = ctypes.CDLL
