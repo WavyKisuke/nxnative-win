@@ -2,14 +2,22 @@ name: Universal IPA Builder (Windows + Linux)
 
 # One workflow for any prepared game in WavyKisuke/Ports.
 # The prepared release must contain Universal-Game-build.tar.zst.part-*
-# archives holding <title_id>_build plus the original game packages
-# (.nsp/.xci/.nsz/.xcz), either in <title_id>_input, beside _build,
-# or nested in the archive. Packages are normalised beside _build
-# before either builder runs.
+# archives holding <title_id>_build in one of three layouts, detected
+# by win/stage_extracted.py after untarring:
+#   existing-extract  _build/extract/<version>/{ExeFS/, RomFS.img}
+#   packages          the original game packages (.nsp/.xci/.nsz/.xcz),
+#                     in <title_id>_input, beside _build, or nested;
+#                     normalised beside _build before the builder runs
+#   exefs-romfs       _build/exefs/* plus romfs.romfs (romfs_index.json
+#                     and shader_cache.* may ride along; shader_cache is
+#                     logged and ignored, shaders still compile)
+# Extracted layouts build with --existing-build --title-id and need no
+# original packages and no prod.keys; the game must have a profile in
+# dm/games. Package layout uses the normal NSP path.
 #
 # Required repository secrets:
 #   PORTS_TOKEN  read access to WavyKisuke/Ports
-#   PROD_KEYS    contents of your own prod.keys
+#   PROD_KEYS    contents of your own prod.keys (package layout only)
 
 on:
   workflow_dispatch:
@@ -86,11 +94,12 @@ jobs:
         shell: pwsh
         run: |
           if ($env:TITLE_ID -notmatch '^[0-9A-Fa-f]{16}$') { throw "title_id must be 16 hex characters." }
+          "TITLE_ID=$($env:TITLE_ID.ToUpperInvariant())" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           if ($env:PACKAGE_VERSION -notmatch '^v[0-9]+$') { throw "package_version must look like v0 or v524288." }
           if ($env:OUTPUT_NAME -notmatch '^[A-Za-z0-9._-]+$') { throw "output_name may only contain letters, numbers, dot, dash and underscore." }
           if ($env:PREPARED_TAG -notmatch '^[A-Za-z0-9._-]+$') { throw "prepared_build_tag contains unsupported characters." }
           if (-not $env:GH_TOKEN) { throw "Missing PORTS_TOKEN secret with read access to WavyKisuke/Ports." }
-          if (-not $env:PROD_KEYS_CONTENT) { throw "Missing PROD_KEYS secret. Store the contents of your own prod.keys file as a repository secret." }
+          if (-not $env:PROD_KEYS_CONTENT) { Write-Host "::warning::No PROD_KEYS secret: extracted layouts build without it, a package-layout archive will fail at staging." }
 
       - name: Free Windows runner disk space
         shell: pwsh
@@ -168,6 +177,8 @@ jobs:
           $spirvExe = Get-ChildItem (Join-Path $spirvSource "build") -Filter "spirv-cross.exe" -File -Recurse | Where-Object FullName -Match "\\Release\\" | Select-Object -First 1
           if (-not $spirvExe) { $spirvExe = Get-ChildItem (Join-Path $spirvSource "build") -Filter "spirv-cross.exe" -File -Recurse | Select-Object -First 1 }
           if (-not $spirvExe) { throw "SPIRV-Cross CLI build did not produce spirv-cross.exe." }
+          Write-Host "spirv-cross version (unpinned upstream HEAD; pin once a known-good version is identified):"
+          & $spirvExe.FullName --version
 
           $cfg = @{
             llvm = (Join-Path $env:ProgramFiles "LLVM")
@@ -198,43 +209,29 @@ jobs:
           zstd -d -f $archive -o (Join-Path $download "Universal-Game-build.tar")
           7z x (Join-Path $download "Universal-Game-build.tar") "-o$stageDir" -y | Out-Host
 
-          $buildName = "${env:TITLE_ID}_build"
-          $buildDirs = @(Get-ChildItem $stageDir -Directory -Recurse | Where-Object Name -eq $buildName)
-          if ($buildDirs.Count -ne 1) {
-            throw "Expected exactly one $buildName folder for title ID $env:TITLE_ID, found $($buildDirs.Count)."
+          $marker = ""
+          $profile = Join-Path $env:GITHUB_WORKSPACE "dm/games/$env:TITLE_ID/game.tsv"
+          if (Test-Path $profile) {
+            $row = Get-Content $profile | Where-Object { $_ -match '^romfs_marker\t' } | Select-Object -First 1
+            if ($row) { $marker = ($row -split "`t")[1].Trim() }
           }
-          $buildDir = $buildDirs[0]
-          if ($buildDir.Parent.FullName -ne $stageDir) {
-            throw "Expected $buildName directly inside the extracted archive; found $($buildDir.FullName)."
-          }
-
-          $packageExtensions = @(".nsp", ".xci", ".nsz", ".xcz")
-          $packages = @(Get-ChildItem $stageDir -File -Recurse |
-            Where-Object { $packageExtensions -contains $_.Extension.ToLowerInvariant() })
-          if ($packages.Count -lt 1) {
-            throw "Prepared archive contains $buildName but no NSP/XCI/NSZ/XCZ package. Create a fresh prepared release that includes the original packages."
-          }
-          foreach ($package in $packages) {
-            if ($package.Directory.FullName -eq $stageDir) { continue }
-            $destination = Join-Path $stageDir $package.Name
-            if (Test-Path $destination) {
-              throw "Package destination already exists; refusing to overwrite: $destination (source: $($package.FullName))"
-            }
-            Move-Item -LiteralPath $package.FullName -Destination $destination
-          }
+          python win/stage_extracted.py --stage $stageDir --title-id "$env:TITLE_ID" --package-version "$env:PACKAGE_VERSION" --marker "$marker" --github-env "$env:GITHUB_ENV"
+          if ($LASTEXITCODE -ne 0) { throw "Staging the prepared archive failed (see [stage] lines above)." }
 
           Remove-Item -LiteralPath $archive, (Join-Path $download "Universal-Game-build.tar") -Force
-          "GAME_INPUT=$stageDir" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          "GAME_BUILD=$($buildDir.FullName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          Get-ChildItem $stageDir -File | Where-Object Extension -in $packageExtensions | Select-Object Name,Length | Format-Table -AutoSize
           Get-PSDrive -Name C | Format-List
 
       - name: Write prod.keys
         shell: pwsh
         run: |
-          $keys = Join-Path $env:RUNNER_TEMP "prod.keys"
-          [System.IO.File]::WriteAllText($keys, $env:PROD_KEYS_CONTENT, [System.Text.UTF8Encoding]::new($false))
-          "PROD_KEYS_PATH=$keys" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          if ($env:EXTRACTED -eq "1") {
+            Write-Host "Extracted layout ($env:LAYOUT): prod.keys not needed, skipping."
+          } else {
+            if (-not $env:PROD_KEYS_CONTENT) { throw "Package layout needs the PROD_KEYS secret (contents of your own prod.keys)." }
+            $keys = Join-Path $env:RUNNER_TEMP "prod.keys"
+            [System.IO.File]::WriteAllText($keys, $env:PROD_KEYS_CONTENT, [System.Text.UTF8Encoding]::new($false))
+            "PROD_KEYS_PATH=$keys" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          }
 
       - name: Build unsigned iOS IPA
         shell: pwsh
@@ -242,10 +239,15 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP "output"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           $ipa = Join-Path $out "$env:OUTPUT_NAME.ipa"
-          python win/build_ipa_windows.py "$env:GAME_INPUT" -k "$env:PROD_KEYS_PATH" --package "$env:PACKAGE_VERSION" --platform ios --gpu none --allow-other-metal --romfs separate --keep-extracted --out $ipa
+          if ($env:EXTRACTED -eq "1") {
+            python win/build_ipa_windows.py "$env:GAME_BUILD" --existing-build --title-id "$env:TITLE_ID" --package "$env:PACKAGE_VERSION" --platform ios --gpu none --allow-other-metal --romfs separate --keep-extracted --out $ipa
+          } else {
+            python win/build_ipa_windows.py "$env:GAME_INPUT" -k "$env:PROD_KEYS_PATH" --package "$env:PACKAGE_VERSION" --platform ios --gpu none --allow-other-metal --romfs separate --keep-extracted --out $ipa
+          }
           if (-not (Test-Path $ipa)) { throw "IPA builder finished without producing $ipa." }
 
-          $romfs = Get-ChildItem $env:GAME_BUILD -Filter "RomFS.img" -File -Recurse | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          $romfsExact = Join-Path $env:GAME_BUILD "extract/$env:PACKAGE_VERSION/RomFS.img"
+          $romfs = if (Test-Path $romfsExact) { Get-Item $romfsExact } else { Get-ChildItem $env:GAME_BUILD -Filter "RomFS.img" -File -Recurse | Sort-Object LastWriteTime -Descending | Select-Object -First 1 }
           if ($romfs) { Copy-Item $romfs.FullName (Join-Path $out "$env:OUTPUT_NAME-RomFS.img") }
 
           if ($env:OUTPUT_MODE -eq "ipa-only") {
@@ -264,6 +266,9 @@ jobs:
           path: |
             ${{ runner.temp }}/output/
             ${{ runner.temp }}/prepared/stage/**/logs/**
+            ${{ runner.temp }}/prepared/stage/*_build/profile/**
+            ${{ runner.temp }}/prepared/stage/*_build/logs/shader_split.log
+            ${{ runner.temp }}/prepared/stage/*_build/logs/dmsh_build.log
           if-no-files-found: warn
           retention-days: 30
 
@@ -295,6 +300,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$TITLE_ID" =~ ^[0-9A-Fa-f]{16}$ ]] || { echo "::error::title_id must be 16 hex characters."; exit 1; }
+          echo "TITLE_ID=${TITLE_ID^^}" >> "$GITHUB_ENV"
           [[ "$PACKAGE_VERSION" =~ ^v[0-9]+$ ]] || { echo "::error::package_version must look like v0 or v524288."; exit 1; }
           [[ "$OUTPUT_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::output_name may only contain letters, numbers, dot, dash and underscore."; exit 1; }
           [[ "$PREPARED_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::prepared_build_tag contains unsupported characters."; exit 1; }
@@ -303,8 +309,7 @@ jobs:
             exit 1
           fi
           if [ -z "${PROD_KEYS_CONTENT:-}" ]; then
-            echo "::error::Missing PROD_KEYS secret."
-            exit 1
+            echo "::warning::No PROD_KEYS secret: extracted layouts build without it, a package-layout archive will fail at staging."
           fi
           df -h
           FREE_GB=$(df -BG "$RUNNER_TEMP" | awk 'NR==2 {gsub("G","",$4); print $4}')
@@ -321,13 +326,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang lld llvm spirv-cross glslang-tools \
-            wine wine64 wine32:i386 p7zip-full zstd cpio
+            wine wine64 wine32:i386 p7zip-full zstd cpio \
+            fonts-dejavu-core fonts-liberation
+          echo "spirv-cross version (apt package; pin once a known-good version is identified):"
+          spirv-cross --version || true
           python3 -m venv "$RUNNER_TEMP/nxw-venv"
           "$RUNNER_TEMP/nxw-venv/bin/python" -m pip install --upgrade pip
           "$RUNNER_TEMP/nxw-venv/bin/python" -m pip install \
-            lz4 capstone fonttools pillow
+            lz4 capstone fonttools pillow unicorn "backports.zstd; python_version < '3.14'"
           echo "$RUNNER_TEMP/nxw-venv/bin" >> "$GITHUB_PATH"
           df -h
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
 
       - name: Set up Apple iOS SDK and Metal tools (via Wine)
         shell: bash
@@ -385,6 +398,18 @@ jobs:
           fi
           echo "IOS_SDK=$IOS_SDK" >> "$GITHUB_ENV"
 
+          # win/build_ipa_windows.py (the Linux driver route) finds the Metal
+          # tools and SDK through win/toolchain.json / NXW_* settings
+          METAL_ROOT="$(dirname "$(dirname "$METAL_EXE")")"
+          python3 - "$METAL_ROOT" "$IOS_SDK" "$WINEPREFIX" <<'PYEOF'
+          import json, sys
+          cfg = {"metal_tools": sys.argv[1], "ios_sdk": sys.argv[2],
+                 "wineprefix": sys.argv[3], "bundle_prefix": "org.nxnativewindows"}
+          open("win/toolchain.json", "w", encoding="utf-8").write(json.dumps(cfg))
+          print("win/toolchain.json:", cfg)
+          PYEOF
+          python3 win/doctor.py || true
+
           rm -f "$XIP_FILE" "$METAL_INSTALLER"
           df -h
 
@@ -414,47 +439,31 @@ jobs:
           zstd -d -c "$ARCHIVE" | tar -xf - -C "$STAGE_DIR"
           rm -f "$ARCHIVE"
 
-          BUILD_DIR="$STAGE_DIR/${TITLE_ID}_build"
-          if [ ! -d "$BUILD_DIR" ]; then
-            echo "::error::Expected $BUILD_DIR in extracted archive. Archive contents:"
-            find "$STAGE_DIR" -maxdepth 3 -print | head -n 250
-            exit 1
+          MARKER=""
+          PROFILE="$GITHUB_WORKSPACE/dm/games/$TITLE_ID/game.tsv"
+          if [ -f "$PROFILE" ]; then
+            MARKER=$(awk -F '\t' '$1 == "romfs_marker" { print $2; exit }' "$PROFILE")
           fi
-
-          mapfile -d '' PACKAGES < <(find "$STAGE_DIR" -type f \
-            \( -iname "*.nsp" -o -iname "*.xci" -o -iname "*.nsz" -o -iname "*.xcz" \) -print0)
-          if [ "${#PACKAGES[@]}" -eq 0 ]; then
-            echo "::error::Prepared archive contains ${TITLE_ID}_build but no NSP/XCI/NSZ/XCZ package."
-            echo "::error::Create a fresh prepared release that includes the original packages, for example in ${TITLE_ID}_input."
-            find "$STAGE_DIR" -maxdepth 3 -print | head -n 250
-            exit 1
-          fi
-
-          for package in "${PACKAGES[@]}"; do
-            if [ "$(dirname "$package")" != "$STAGE_DIR" ]; then
-              target="$STAGE_DIR/$(basename "$package")"
-              if [ -e "$target" ]; then
-                echo "::error::Package staging collision: $target"
-                exit 1
-              fi
-              mv "$package" "$target"
-            fi
-          done
-
-          echo "GAME_INPUT=$STAGE_DIR" >> "$GITHUB_ENV"
-          echo "GAME_BUILD=$BUILD_DIR" >> "$GITHUB_ENV"
-          echo "Staged game packages:"
-          find "$STAGE_DIR" -maxdepth 1 -type f \( -iname "*.nsp" -o -iname "*.xci" -o -iname "*.nsz" -o -iname "*.xcz" \) -printf '%f (%s bytes)\n'
+          python3 win/stage_extracted.py --stage "$STAGE_DIR" --title-id "$TITLE_ID" \
+            --package-version "$PACKAGE_VERSION" --marker "$MARKER" --github-env "$GITHUB_ENV"
           df -h
 
       - name: Write prod.keys
         shell: bash
         run: |
           set -euo pipefail
-          KEYS_PATH="$RUNNER_TEMP/prod.keys"
-          printf "%s" "$PROD_KEYS_CONTENT" > "$KEYS_PATH"
-          chmod 600 "$KEYS_PATH"
-          echo "PROD_KEYS_PATH=$KEYS_PATH" >> "$GITHUB_ENV"
+          if [ "${EXTRACTED:-0}" = "1" ]; then
+            echo "Extracted layout (${LAYOUT:-}): prod.keys not needed, skipping."
+          else
+            if [ -z "${PROD_KEYS_CONTENT:-}" ]; then
+              echo "::error::Package layout needs the PROD_KEYS secret (contents of your own prod.keys)."
+              exit 1
+            fi
+            KEYS_PATH="$RUNNER_TEMP/prod.keys"
+            printf "%s" "$PROD_KEYS_CONTENT" > "$KEYS_PATH"
+            chmod 600 "$KEYS_PATH"
+            echo "PROD_KEYS_PATH=$KEYS_PATH" >> "$GITHUB_ENV"
+          fi
 
       - name: Build unsigned iOS IPA
         shell: bash
@@ -464,17 +473,35 @@ jobs:
           mkdir -p "$OUT_DIR"
           IPA_PATH="$OUT_DIR/${OUTPUT_NAME}.ipa"
 
-          SDKROOT="$IOS_SDK" python3 scripts/build_ipa_from_nsp.py "$GAME_INPUT" \
-            -k "$PROD_KEYS_PATH" \
-            --package "$PACKAGE_VERSION" \
-            --platform ios \
-            --gpu none \
-            --allow-other-metal \
-            --romfs separate \
-            --keep-extracted \
-            --out "$IPA_PATH"
+          # Both layouts go through the Windows/Linux driver so its patches
+          # (oodle emulator, capture stubs, Wine Metal toolchain) apply
+          if [ "${EXTRACTED:-0}" = "1" ]; then
+            SDKROOT="$IOS_SDK" python3 win/build_ipa_windows.py "$GAME_BUILD" \
+              --existing-build \
+              --title-id "$TITLE_ID" \
+              --package "$PACKAGE_VERSION" \
+              --platform ios \
+              --gpu none \
+              --allow-other-metal \
+              --romfs separate \
+              --keep-extracted \
+              --out "$IPA_PATH"
+          else
+            SDKROOT="$IOS_SDK" python3 win/build_ipa_windows.py "$GAME_INPUT" \
+              -k "$PROD_KEYS_PATH" \
+              --package "$PACKAGE_VERSION" \
+              --platform ios \
+              --gpu none \
+              --allow-other-metal \
+              --romfs separate \
+              --keep-extracted \
+              --out "$IPA_PATH"
+          fi
 
-          ROMFS_IMG=$(find "$GAME_BUILD" -type f -name "RomFS.img" -print -quit)
+          ROMFS_IMG="$GAME_BUILD/extract/$PACKAGE_VERSION/RomFS.img"
+          if [ ! -f "$ROMFS_IMG" ]; then
+            ROMFS_IMG=$(find "$GAME_BUILD" -type f -name "RomFS.img" -print -quit)
+          fi
           if [ -n "$ROMFS_IMG" ]; then
             cp "$ROMFS_IMG" "$OUT_DIR/${OUTPUT_NAME}-RomFS.img"
           fi
@@ -506,5 +533,8 @@ jobs:
           path: |
             ${{ runner.temp }}/output/
             ${{ runner.temp }}/prepared/stage/**/logs/**
+            ${{ runner.temp }}/prepared/stage/*_build/profile/**
+            ${{ runner.temp }}/prepared/stage/*_build/logs/shader_split.log
+            ${{ runner.temp }}/prepared/stage/*_build/logs/dmsh_build.log
           if-no-files-found: warn
           retention-days: 30
