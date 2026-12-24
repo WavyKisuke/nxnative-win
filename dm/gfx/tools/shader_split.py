@@ -1564,23 +1564,34 @@ def trinity_shaders(path, rel, packs, out):
 UE_LEGACY = 'UE legacy pak'
 def ue_legacy_jobs(files, parts=64):
     """Unreal paks whose shaders are inline in the cooked packages (uepak.inline_shaders): legacy paks (version 4, DRAGON QUEST XI S: pakchunk0-Switch.pak and pakchunk1-Switch.pak, 13.8 GB,
-    and the update's *_0_P.pak) and version 11 paks without shader code archives (OCTOPATH TRAVELER II: Majesty-Switch.pak, 3.3 GB). The engine mounts them all as one view, and a patch pak
-    (name ending in _P.pak) wins over the others for the same path. Only the newest copy of each path is scanned. → ([(pak path, rel, (UE_LEGACY, names)), …] in about equal raw sizes, the pak paths taken)"""
-    def inline(p):
-        try: return uepak.inline_shaders(p)
-        except (OSError, ValueError, struct.error): return False
-    paks = [(p, r) for p, r in files if p.endswith('.pak') and inline(p)]
-    if not paks: return [], set()
+    and the update's *_0_P.pak; version 9, Guilty Gear Strive: pakchunk0-Switch.pak, frozen index or not) and version 11 paks without shader code archives (OCTOPATH TRAVELER II:
+    Majesty-Switch.pak, 3.3 GB). The engine mounts them all as one view, and a patch pak (name ending in _P.pak) wins over the others for the same path. Only the newest copy of
+    each path is scanned. An Unreal pak this reader does not read is named in a [RED] line and taken out of the loose files, never scanned whole as one loose file (Guilty Gear's
+    version 9 pak was, at 0/10 files for minutes, before version 9 was read). → ([(pak path, rel, (UE_LEGACY, names)), …] in about equal raw sizes, the pak paths taken)"""
+    paks, taken = [], set()
+    for p, r in files:
+        if not p.endswith('.pak'): continue
+        try: inl = uepak.inline_shaders(p)
+        except uepak.UnsupportedPak as e:
+            print(f'[RED] {r}: {e} (its shaders are left out; the pak is not scanned as a loose file)', flush=True); taken.add(p); continue
+        except (OSError, ValueError, struct.error): continue   # shorter than a footer, or no Unreal pak: a loose file like any other
+        if inl: paks.append((p, r))
+    if not paks: return [], taken
     view = {}
     for p, r in sorted(paks, key=lambda x: (x[1].endswith('_P.pak'), x[1])):   # patch paks last, so they replace; one view per pak folder (one per version given)
         pk = uepak.Pak(p)
-        for name in pk.files: view[(os.path.dirname(p), os.path.normpath(pk.mount + name))] = (p, r, name, pk.entry(name)['raw'])
+        print(f'{r}: {uepak.pak_diagnostic(p)}, {len(pk.files)} files', flush=True)
+        for name in pk.files:
+            key = (os.path.dirname(p), os.path.normpath(pk.mount + name))
+            if pk.entry(name).get('deleted'): view.pop(key, None)
+            else: view[key] = (p, r, name, pk.entry(name)['raw'])
+        pk.f.close()
     jobs, cur, size, step = [], collections.defaultdict(list), 0, sum(v[3] for v in view.values()) / parts
     for p, r, name, raw in sorted(view.values(), key=lambda x: (x[1], x[2])):
         cur[(p, r)].append(name); size += raw
         if size >= step: jobs += [(p_, r_, (UE_LEGACY, tuple(ns))) for (p_, r_), ns in cur.items()]; cur, size = collections.defaultdict(list), 0
     jobs += [(p_, r_, (UE_LEGACY, tuple(ns))) for (p_, r_), ns in cur.items()]
-    return jobs, {p for p, _ in paks}
+    return jobs, taken | {p for p, _ in paks}
 
 _PAKS = {}
 def ue_legacy_shaders(path, rel, names, out):
@@ -2192,6 +2203,11 @@ def scan_file_in(args):
                 if '.fx' in entry[0] or '/shaders/' in entry[0] or entry[0].endswith(('.vs.bin', '.ps.bin', '.fs.bin')):
                     found += phyre_shaders(vbf.read(f, entry), f'/{rel}/{entry[0]}')
         return rel, uniq_keys(found), var_pairs(found), trees
+    size = os.path.getsize(path)
+    if path.endswith('.pak') and size > 512 << 20:   # a pak no reader took (ue_legacy_jobs names the Unreal ones it cannot read): reading it whole into one worker is the Guilty Gear version 9 stall, not a scan
+        print(f'[RED] {rel}: a {size} byte .pak no reader took is not scanned as a loose file (its shaders are left out)', flush=True)
+        return rel, {}, set(), {}
+    if size > 64 << 20: print(f'scanning loose file {rel} ({size} bytes)', flush=True)
     if head[:4] == ZSTD_MAGIC: d = unzs(path)   # by the magic: Paper Mario: The Thousand-Year Door names its zstd files .zst (8,726, its shaders among them)
     else:
         with open(path, 'rb') as f: d = f.read()
@@ -2313,7 +2329,7 @@ def main():
     files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in zips and p not in arhs]
     with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, {}, zdicts)) as ex:
         n = len(big) + len(files)
-        results += pooled(ex, big, n) + pooled(ex, files, n, len(big), chunk=16)
+        results += pooled(ex, big, n) + pooled(ex, files, n, len(big), chunk=1 if len(files) < 256 else 16)   # a small loose-file set counts file by file, not one batch of 16 at 0%
     trees, defer = {}, []
     for rel, uniq, pr, extra in results:
         if extra == 'defer': defer.append(rel)

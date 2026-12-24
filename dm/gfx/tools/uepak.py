@@ -25,6 +25,11 @@
 #   (i64, from the file start before version 5, from the entry after), the encrypted flag (u8) and the compression block size (u32). The FPakEntry is repeated in front of the data.
 #   The compression flags are no names: 1 zlib, 2 gzip, 4 custom; DRAGON QUEST XI S's engine uses 3, which is LZ5 2.0 (main exports LZ5_*; every block starts with its level, 0x2d = 45), and only the
 #   game's own decoder reads it (hle_oodle.c, through a decode function given to Pak.read).
+# Version 9 (UE 4.25, PakFile_Version_FrozenIndex: Guilty Gear Strive, RED/Content/Paks/pakchunk0-Switch.pak, 408,330 files) is version 8's per-file index with a 222-byte footer: key GUID,
+#   encrypted flag, magic 0xcd from the end, version, index offset/size, SHA-1, the frozen-index flag (one byte), then five 32-byte compression method names. With the flag clear the index is
+#   version 8's (mount point, count, per file a name and an FPakEntry whose compression method is an i32 index into the names); with it set the index is a frozen memory image
+#   (FPakFile::FFrozenIndex: mount point, the entries and a directory map, all FMemoryImageString / TMemoryImageArray / TMap with frozen pointers, frozen_index below).
+#   Version 8 (UE 4.22-4.23) is the same without the frozen byte (221-byte footer, magic 0xcc; the first 4.22 paks have four names, a 189-byte footer, magic 0xac, and a u8 method index).
 # Unreal Engine 4.27 with bShareMaterialShaderCode off (OCTOPATH TRAVELER II: Majesty/Content/Paks/Majesty-Switch.pak, version 11, 3.3 GB / 376,601 files, index not encrypted, Zlib blocks)
 #   has no shader code archive at all: each material keeps its shaders in its own cooked package (.uexp) and the engine's global shaders are in Engine/GlobalShaderCache-SF_GLSL_SWITCH.bin,
 #   every shader an LSLG record stored without compression, as in a legacy pak (inline_shaders; shader_split.py ue_legacy_jobs reads them). Zlib and LZ4 blocks are decoded here (Pak.read).
@@ -145,13 +150,20 @@ class R:
         if n < 0: return self.raw(-2 * n).decode('utf-16-le')[:-1]
         return self.raw(n)[:-1].decode('utf-8', 'replace') if n else ''
 
-LEGACY = (4,)   # legacy pak versions read (the per-file index); 11 has the encoded one
-LEGACY_METHODS = {1: 'Zlib', 2: 'Gzip', 3: 'LZ5', 4: 'Custom'}   # compression flags of a legacy pak (3: DRAGON QUEST XI S's engine, see the header)
+LEGACY = (4, 8, 9)   # legacy pak versions read (the per-file index); 11 has the encoded one. 8 and 9 name their compression methods in the footer, 4 flags them
+LEGACY_METHODS = {1: 'Zlib', 2: 'Gzip', 3: 'LZ5', 4: 'Custom'}   # compression flags of a version 4 pak (3: DRAGON QUEST XI S's engine, see the header)
+SUPPORTED = LEGACY + (11,)
+
+class UnsupportedPak(ValueError):
+    """An Unreal pak (its magic is in the footer) of a version or layout this reader does not read: callers must not fall through to scanning the pak as a loose file"""
 
 def magic_back(f):
-    """(how far from the end the footer's magic is, the pak version): a legacy footer is the last 0x2d bytes (magic 0x2c from the end); version 11's magic is 0xc8 from the end in
-    Octopath Traveler 0 (UE5) and 0xcc in Unreal Engine 4.27 (DRAGON QUEST VII Reimagined: five whole 32-byte compression method names after the SHA-1)"""
-    for back in (0x2c, 0xc8, 0xcc):
+    """(how far from the end the footer's magic is, the pak version): a version 4 footer is the last 0x2d bytes (magic 0x2c from the end); version 11's magic is 0xc8 from the end in
+    Octopath Traveler 0 (UE5) and 0xcc in Unreal Engine 4.27 (five whole 32-byte compression method names after the SHA-1); version 9's is 0xcd (the frozen-index byte before the
+    names) and the first version 8 paks' 0xac (four names)"""
+    size = f.seek(0, 2)
+    for back in (0x2c, 0xac, 0xc8, 0xcc, 0xcd):
+        if size < back: continue
         f.seek(-back, 2); m, ver = struct.unpack('<II', f.read(8))
         if m == PAK_MAGIC: return back, ver
     raise ValueError('no pak footer')
@@ -159,17 +171,33 @@ def magic_back(f):
 def pak_version(f):
     return magic_back(f)[1]
 
+def _footer(f):
+    """(encrypted index, index offset, index size, compression method names by number from 1, version, frozen index, footer hex for diagnostics)"""
+    back, ver = magic_back(f)
+    want = {4: (0x2c,), 8: (0xac, 0xcc), 9: (0xcd,), 11: (0xc8, 0xcc)}.get(ver, ())
+    if back not in want:
+        f.seek(-min(back + 21, f.seek(0, 2)), 2); raw = f.read(back + 21)
+        why = f'pak version {ver} is not read (only {", ".join(map(str, SUPPORTED))} are)' if ver not in SUPPORTED else f'pak version {ver} with its magic {back:#x} bytes from the end, where that version has none'
+        raise UnsupportedPak(f'{why}; footer tail {raw.hex()}')
+    if ver == 4:
+        f.seek(-0x2d, 2); ft = f.read(0x2d); ioff, isz = struct.unpack_from('<QQ', ft, 9)
+        return ft[0], ioff, isz, [LEGACY_METHODS.get(i, f'flags {i}') for i in range(1, 8)], ver, 0, ft.hex()
+    f.seek(-(back + 21), 2); ft = f.read(back + 21); k = 21   # key GUID (16) and the encrypted flag precede the magic, at ft[k - 1]
+    ioff, isz = struct.unpack_from('<QQ', ft, k + 8)
+    frozen = ft[k + 44] if ver == 9 else 0   # version 9's frozen-index byte sits between the index SHA-1 and the method names
+    n0 = k + 44 + (ver == 9); names = 4 if back in (0xac, 0xc8) else 5
+    methods = [ft[n0 + 32 * i:n0 + 32 + 32 * i].rstrip(b'\0').decode('latin1') for i in range(names)]
+    if ioff + isz > f.seek(0, 2): raise UnsupportedPak(f'pak version {ver}: the index ({isz:#x} bytes at {ioff:#x}) runs past the end of the pak; footer {ft.hex()}')
+    return ft[k - 1], ioff, isz, methods, ver, frozen, ft.hex()
+
 def footer(f):
     """(encrypted index, index offset, index size, compression method names by number from 1, version)"""
-    back, ver = magic_back(f)
-    if ver in LEGACY:
-        f.seek(-0x2d, 2); ft = f.read(0x2d); ioff, isz = struct.unpack_from('<QQ', ft, 9)
-        return ft[0], ioff, isz, [LEGACY_METHODS.get(i, f'flags {i}') for i in range(1, 8)], ver
-    if ver != 11: raise ValueError(f'pak version {ver}, only {", ".join(map(str, LEGACY))} and 11 are read')
-    f.seek(-(back + 21), 2); ft = f.read(back + 21); k = 21
-    ioff, isz = struct.unpack_from('<QQ', ft, k + 8)
-    methods = [ft[k + 44 + 32 * i:k + 76 + 32 * i].rstrip(b'\0').decode('latin1') for i in range(5)]
-    return ft[k - 1], ioff, isz, methods, ver
+    return _footer(f)[:5]
+
+def pak_diagnostic(path):
+    """One line naming a pak's version, frozen flag, index place and compression method names, for a build log: the first real run of a new pak version shows what it holds"""
+    with open(path, 'rb') as f: enc, ioff, isz, methods, ver, frozen, _ = _footer(f)
+    return f'pak version {ver}, index {"encrypted, " if enc else ""}{isz} bytes at {ioff:#x}{", frozen" if frozen else ""}, compression methods {[m for m in methods if m]}'
 
 def find_key(img, lo, hi, pak):
     """The AES key among main's 32-byte windows (read-only and data segments, 4-aligned, at least 20 distinct bytes): the one that decrypts the index start to a short mount point"""
@@ -182,22 +210,87 @@ def find_key(img, lo, hi, pak):
         if 0 < struct.unpack_from('<i', d)[0] < 512 and d[4:7] == b'../': return w
     return None
 
+
+def frozen_index(b, methods):
+    """A version 9 frozen index (FPakFile::FFrozenIndex) → (mount point, {name: entry}): the index bytes are a memory image whose root is the mount point
+    (FMemoryImageString), the entries (TMemoryImageArray<FPakEntry>) and the directory index (TMap<FMemoryImageString, TMap<FMemoryImageString, int32>>).
+    A frozen pointer is a u64 whose low bit marks it frozen and whose rest is the signed offset from the pointer itself to its data (pre-UE5 packing);
+    a string or array header is that pointer and i32 Num, i32 Max, the data elsewhere in the image (a string's characters are UTF-16, NUL included in Num).
+    A TMap is a TSparseArray of its pairs (each pair padded to 8, then HashNextId and HashIndex i32s) plus a hash pointer and size; the sparse array header
+    is its data pointer, Num, Max, the allocation bit array (the same header shape, one bit per slot) and FirstFreeIndex/NumFreeIndices i32s, and only the
+    slots whose allocation bit is set are live. A frozen FPakEntry is offset, stored size, raw size (i64 each), the SHA-1 and 4 pad bytes, the compression
+    blocks as a TMemoryImageArray of (start, end) i64 pairs (relative to the entry, as in the serialized index from version 5), the compression block size
+    (u32), the compression method index (i32, 0 = stored, else into the footer's names) and the flags byte (1 encrypted, 2 deleted); 73 bytes, 80 with the
+    array's 8-byte alignment. The entry repeated in front of a file's data keeps the serialized 53-byte form, as in version 8."""
+    def fail(why): raise UnsupportedPak(f'frozen pak index: {why} (index {len(b)} bytes, head {b[:64].hex()})')
+    def u(at, fmt):
+        if at < 0 or at + struct.calcsize(fmt) > len(b): fail(f'read of {fmt} at {at:#x} is outside the index')
+        return struct.unpack_from(fmt, b, at)
+    def header(at):
+        """(data offset, Num) of a frozen string/array/bit-array header at at"""
+        packed, num, mx = u(at, '<qii')[0], *u(at + 8, '<ii')
+        if num < 0 or mx < num or num > len(b): fail(f'array header at {at:#x} has Num {num}, Max {mx}')
+        return at + (packed >> 1), num
+    def fstring(at):
+        data, num = header(at)
+        if num <= 1: return ''
+        if data < 0 or data + 2 * num > len(b): fail(f'string at {at:#x} ({num} characters at {data:#x}) is outside the index')
+        return b[data:data + 2 * (num - 1)].decode('utf-16-le', 'replace')
+    def sparse(at, stride, get):
+        """The live elements of a TSparseArray whose header is at at, each stride bytes in its data array"""
+        data, num = header(at)
+        bits_at, nbits = header(at + 16)
+        if nbits < num: fail(f'sparse array at {at:#x} has {num} slots but {nbits} allocation bits')
+        words = [u(bits_at + 4 * i, '<I')[0] for i in range((nbits + 31) // 32)] if num else []
+        return [get(data + stride * i) for i in range(num) if words[i >> 5] >> (i & 31) & 1]
+    def tmap(at, key_size, val_size, get):
+        """A TMap's live (key, value) pairs, read by get(slot) → pair; its header is the sparse array's 40 bytes and the hash pointer and size (12)"""
+        return sparse(at, (key_size + val_size + 7) // 8 * 8 + 8, get)
+    if len(b) < 88: fail('shorter than the frozen root (mount point, entries, directory index)')
+    mount = fstring(0)
+    data, count = header(16)
+    entries = []
+    for i in range(count):
+        at = data + 80 * i
+        off, size, raw = u(at, '<qqq')
+        bdata, nblk = header(at + 48)
+        blocks = [(st, en - st) for st, en in (u(bdata + 16 * k, '<qq') for k in range(nblk))]
+        bsz, meth, flags = u(at + 64, '<IiB')
+        if off < 0 or size < 0 or raw < 0 or meth < 0 or meth > len(methods): fail(f'entry {i} has offset {off}, stored {size}, raw {raw}, compression method index {meth} of {len(methods)} names')
+        head = 53 + (4 + 16 * nblk if meth else 0)
+        entries.append(dict(off=off, raw=raw, size=size, method=methods[meth - 1] if meth else '', encrypted=flags & 1, deleted=flags >> 1 & 1,
+                            block_size=bsz, blocks=blocks or [(head, size)], head=head))
+    files = {}
+    for dn, inner in tmap(32, 16, 56, lambda at: (fstring(at), tmap(at + 16, 16, 4, lambda s: (fstring(s), u(s + 16, '<i')[0])))):
+        for fn, idx in inner:
+            if not 0 <= idx < count: fail(f'directory index names entry {idx} of {count} for {dn}{fn}')
+            files[(dn + fn).lstrip('/')] = entries[idx]
+    return mount, files, count
+
 class Pak:
     def __init__(self, path, key=None):
         self.path, self.key = path, key; self.f = open(path, 'rb')
-        enc, ioff, isz, self.methods, self.version = footer(self.f)
+        try: enc, ioff, isz, self.methods, self.version, self.frozen, self.footer_hex = _footer(self.f)
+        except Exception: self.f.close(); raise
         if enc and not key: raise ValueError(f'{path}: the index is encrypted and no key was given')
-        r = R(self.read_at(ioff, isz, enc))
+        index = self.read_at(ioff, isz, enc)
+        if self.frozen:
+            self.mount, self.files, self.count = frozen_index(index, self.methods)
+            return
+        r = R(index)
         self.mount = r.fstr(); self.count = r.take('<i')
         if self.version in LEGACY:   # one FPakEntry per file, kept as parsed
             self.files = {}
+            narrow = self.version == 8 and len(self.methods) == 4   # the first version 8 paks: four method names and a u8 method index (50-byte entry head)
             for _ in range(self.count):
-                name = r.fstr(); off, size, raw, meth = r.take('<qqqi'); r.raw(20)
+                name = r.fstr(); off, size, raw = r.take('<qqq'); meth = r.take('<B' if narrow else '<i'); r.raw(20)
+                if meth < 0 or meth > len(self.methods): raise UnsupportedPak(f'{path}: {name} has compression method index {meth} of {len(self.methods)} names {self.methods}; footer {self.footer_hex}')
                 blocks = [r.take('<qq') for _ in range(r.take('<i'))] if meth else []
-                e, bsz = r.take('<BI'); head = 53 + (4 + 16 * len(blocks) if meth else 0)
-                if self.version < 5: blocks = [(s - off, t - s) for s, t in blocks]
+                e, bsz = r.take('<BI'); head = (50 if narrow else 53) + (4 + 16 * len(blocks) if meth else 0)
+                if self.version < 5: blocks = [(s - off, t - s) for s, t in blocks]   # before version 5 the block starts are from the file start, after it from the entry
                 else: blocks = [(s, t - s) for s, t in blocks]
-                self.files[name] = dict(off=off, raw=raw, size=size, method=self.methods[meth - 1] if meth else '', encrypted=e, block_size=bsz, blocks=blocks or [(head, size)])
+                self.files[name] = dict(off=off, raw=raw, size=size, method=self.methods[meth - 1] if meth else '', encrypted=e & 1, deleted=e >> 1 & 1,
+                                        block_size=bsz, blocks=blocks or [(head, size)], head=head)
             return
         r.take('<Q')
         if r.take('<i'): r.take('<QQ'); r.raw(20)   # path hash index (not needed with the full directory index)
@@ -225,15 +318,20 @@ class Pak:
         if nblk == 1 and not enc: blocks = [(cur, size)]
         else:
             for _ in range(nblk): s = r.take('<I'); blocks.append((cur, s)); cur += (s + 15) & ~15 if enc else s
-        return dict(off=off, raw=raw, size=size, method=self.methods[meth - 1] if meth else '', encrypted=enc, block_size=bsz, blocks=blocks)
+        return dict(off=off, raw=raw, size=size, method=self.methods[meth - 1] if meth else '', encrypted=enc, deleted=0, block_size=bsz, blocks=blocks, head=53 + (4 + 16 * nblk if meth else 0))
     def read(self, path, decode=None):
         """A file's bytes, block by block (each block holds block_size raw bytes, the last one the rest). Zlib and LZ4 blocks are decoded here (OCTOPATH TRAVELER II: Zlib); any other
         method needs decode(block bytes, raw length) → bytes: the game's own decoder in the Mac host (shader_split.py oodle); Octopath Traveler 0's archives go through the Oodle job instead"""
         e = self.entry(path)
-        if not e['method']: return self.read_at(e['off'] + 53, e['size'], e['encrypted'])
+        if not e['method']: return self.read_at(e['off'] + e.get('head', 53), e['size'], e['encrypted'])
         if e['method'] == 'Zlib': import zlib; decode = lambda b, k: zlib.decompress(b)
+        elif e['method'] == 'Gzip': import gzip; decode = lambda b, k: gzip.decompress(b)
         elif e['method'] == 'LZ4': import lz4.block; decode = lambda b, k: lz4.block.decompress(b, uncompressed_size=k)
-        elif not decode: raise ValueError(f'{path} is {e["method"]}-compressed in the pak')
+        elif e['method'] == 'Zstd':
+            try: import zstandard
+            except ImportError: raise ValueError(f'{path} is Zstd-compressed in the pak and the zstandard package is not installed') from None
+            decode = lambda b, k: zstandard.ZstdDecompressor().decompress(b, max_output_size=k)
+        elif not decode: raise ValueError(f'{path} is {e["method"]}-compressed in the pak (version {self.version}, methods {self.methods}): it needs the game\'s own decoder (decode), which no caller gave')
         out, left = [], e['raw']
         for s, n in e['blocks']:
             k = min(left, e['block_size']); out.append(decode(self.read_at(e['off'] + s, n, e['encrypted']), k)); left -= k
@@ -409,13 +507,18 @@ def paks(romfs):
     return sorted(os.path.join(dp, f) for dp, _, fs in os.walk(romfs) for f in fs if f.endswith('.pak'))
 
 def inline_shaders(path):
-    """Whether a pak keeps its shaders inline in its cooked packages rather than in shader code archives: every legacy pak (DRAGON QUEST XI S), and a version 11 pak whose directory index
-    names cooked packages (.uexp) and no .ushaderbytecode (OCTOPATH TRAVELER II: bShareMaterialShaderCode off). FINAL FANTASY RESONANCE's pak holds configs only (its shaders are in its IoStore
-    container) and Octopath Traveler 0's index is encrypted (reading it takes main's key; it holds the archives): neither counts"""
+    """Whether a pak keeps its shaders inline in its cooked packages rather than in shader code archives: a legacy pak (version 4, 8 or 9) or a version 11 pak whose index
+    names cooked packages (.uexp) and no .ushaderbytecode (OCTOPATH TRAVELER II: bShareMaterialShaderCode off; Guilty Gear Strive: version 9, frozen or not). FINAL FANTASY
+    RESONANCE's pak holds configs only (its shaders are in its IoStore container) and Octopath Traveler 0's index is encrypted (reading it takes main's key; it holds the
+    archives): neither counts. An encrypted legacy index cannot be named without the key, so it counts as inline, as version 4 always did. Raises UnsupportedPak for an
+    Unreal pak this reader does not read, so no caller scans it as a loose file by mistake"""
+    with open(path, 'rb') as f: enc, ioff, isz, _, ver, frozen, _ = _footer(f)
+    if ver in LEGACY and enc: return True
+    if ver in LEGACY:
+        pk = Pak(path); names = [n for n, e in pk.files.items() if not e.get('deleted')]; pk.f.close()
+        return not any(n.endswith('.ushaderbytecode') for n in names) and any(n.endswith('.uexp') or 'GlobalShaderCache' in n for n in names)
+    if enc: return False
     with open(path, 'rb') as f:
-        enc, ioff, isz, _, ver = footer(f)
-        if ver in LEGACY: return True
-        if enc: return False
         f.seek(ioff); r = R(f.read(isz)); r.fstr(); r.take('<iQ')
         if r.take('<i'): r.take('<QQ'); r.raw(20)
         if not r.take('<i'): return False
@@ -428,6 +531,7 @@ def unreal_paks(romfs, inline=None):
     out = []
     for p in paks(romfs):
         try: inl = inline_shaders(p)
+        except UnsupportedPak as e: print(f'[RED] {p}: {e}', flush=True); continue
         except (OSError, ValueError, struct.error): continue   # shorter than a footer, or no Unreal pak
         if inline is None or inl == inline: out.append(p)
     return out
