@@ -170,15 +170,25 @@ jobs:
           $iosSdk = Get-ChildItem $sdkOut -Directory -Filter "iPhoneOS*.sdk" | Sort-Object Name -Descending | Select-Object -First 1
           if (-not $iosSdk) { throw "Xcode 27.3 extraction did not produce an iPhoneOS*.sdk folder." }
 
+          # SPIRV-Cross from the pinned upstream commit (dm/gfx/tools/own_compilers.py SPIRV_COMMIT): the chain lock hashes the shipped Mac
+          # binary, which no Windows build can byte-match, so the source is pinned and --allow-other-spirv-cross lets that build through
+          $spirvCommit = "41c2648c7d1d45b9c97922af2f6ad75e26802c29"
           $spirvSource = Join-Path $tools "SPIRV-Cross"
-          git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Cross.git $spirvSource
-          cmake -S $spirvSource -B (Join-Path $spirvSource "build") -DSPIRV_CROSS_CLI=ON -DSPIRV_CROSS_ENABLE_TESTS=OFF
+          git clone --filter=blob:none --no-checkout https://github.com/KhronosGroup/SPIRV-Cross.git $spirvSource
+          git -C $spirvSource fetch --depth 1 origin $spirvCommit
+          git -C $spirvSource checkout --detach FETCH_HEAD
+          $spirvHead = git -C $spirvSource rev-parse HEAD
+          if ($spirvHead -ne $spirvCommit) { throw "SPIRV-Cross checkout is $spirvHead, not the pinned $spirvCommit." }
+          $env:SOURCE_DATE_EPOCH = git -C $spirvSource log -1 --format=%ct
+          cmake -S $spirvSource -B (Join-Path $spirvSource "build") -DCMAKE_BUILD_TYPE=Release -DSPIRV_CROSS_CLI=ON -DSPIRV_CROSS_ENABLE_TESTS=OFF -DSPIRV_CROSS_SKIP_INSTALL=ON
           cmake --build (Join-Path $spirvSource "build") --config Release --target spirv-cross
           $spirvExe = Get-ChildItem (Join-Path $spirvSource "build") -Filter "spirv-cross.exe" -File -Recurse | Where-Object FullName -Match "\\Release\\" | Select-Object -First 1
           if (-not $spirvExe) { $spirvExe = Get-ChildItem (Join-Path $spirvSource "build") -Filter "spirv-cross.exe" -File -Recurse | Select-Object -First 1 }
           if (-not $spirvExe) { throw "SPIRV-Cross CLI build did not produce spirv-cross.exe." }
-          Write-Host "spirv-cross version (unpinned upstream HEAD; pin once a known-good version is identified):"
+          Write-Host "spirv-cross pinned commit $spirvCommit :"
+          & $spirvExe.FullName --revision
           & $spirvExe.FullName --version
+          "DM_SPIRV_CROSS_COMMIT=$spirvCommit" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
           $cfg = @{
             llvm = (Join-Path $env:ProgramFiles "LLVM")
@@ -240,9 +250,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           $ipa = Join-Path $out "$env:OUTPUT_NAME.ipa"
           if ($env:EXTRACTED -eq "1") {
-            python win/build_ipa_windows.py "$env:GAME_BUILD" --existing-build --title-id "$env:TITLE_ID" --package "$env:PACKAGE_VERSION" --platform ios --gpu none --allow-other-metal --romfs separate --keep-extracted --out $ipa
+            python win/build_ipa_windows.py "$env:GAME_BUILD" --existing-build --title-id "$env:TITLE_ID" --package "$env:PACKAGE_VERSION" --platform ios --gpu none --allow-other-metal --allow-other-spirv-cross --romfs separate --keep-extracted --out $ipa
           } else {
-            python win/build_ipa_windows.py "$env:GAME_INPUT" -k "$env:PROD_KEYS_PATH" --package "$env:PACKAGE_VERSION" --platform ios --gpu none --allow-other-metal --romfs separate --keep-extracted --out $ipa
+            python win/build_ipa_windows.py "$env:GAME_INPUT" -k "$env:PROD_KEYS_PATH" --package "$env:PACKAGE_VERSION" --platform ios --gpu none --allow-other-metal --allow-other-spirv-cross --romfs separate --keep-extracted --out $ipa
           }
           if (-not (Test-Path $ipa)) { throw "IPA builder finished without producing $ipa." }
 
@@ -325,11 +335,9 @@ jobs:
           sudo dpkg --add-architecture i386
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld llvm spirv-cross glslang-tools \
+            clang lld llvm glslang-tools cmake \
             wine wine64 wine32:i386 p7zip-full zstd cpio \
             fonts-dejavu-core fonts-liberation
-          echo "spirv-cross version (apt package; pin once a known-good version is identified):"
-          spirv-cross --version || true
           python3 -m venv "$RUNNER_TEMP/nxw-venv"
           "$RUNNER_TEMP/nxw-venv/bin/python" -m pip install --upgrade pip
           "$RUNNER_TEMP/nxw-venv/bin/python" -m pip install \
@@ -390,6 +398,22 @@ jobs:
           chmod +x "$BIN_WRAP/metal" "$BIN_WRAP/metallib"
           echo "$BIN_WRAP" >> "$GITHUB_PATH"
 
+          # SPIRV-Cross from the pinned upstream commit (own_compilers.py SPIRV_COMMIT), as on Windows: the apt package is unpinned and
+          # the chain lock hashes the shipped Mac binary, so the source is pinned and --allow-other-spirv-cross lets that build through
+          SPIRV_COMMIT="41c2648c7d1d45b9c97922af2f6ad75e26802c29"
+          git clone --filter=blob:none --no-checkout https://github.com/KhronosGroup/SPIRV-Cross.git "$TOOLS_DIR/SPIRV-Cross"
+          git -C "$TOOLS_DIR/SPIRV-Cross" fetch --depth 1 origin "$SPIRV_COMMIT"
+          git -C "$TOOLS_DIR/SPIRV-Cross" checkout --detach FETCH_HEAD
+          test "$(git -C "$TOOLS_DIR/SPIRV-Cross" rev-parse HEAD)" = "$SPIRV_COMMIT"
+          SOURCE_DATE_EPOCH=$(git -C "$TOOLS_DIR/SPIRV-Cross" log -1 --format=%ct) \
+            cmake -S "$TOOLS_DIR/SPIRV-Cross" -B "$TOOLS_DIR/SPIRV-Cross/build" -DCMAKE_BUILD_TYPE=Release \
+            -DSPIRV_CROSS_CLI=ON -DSPIRV_CROSS_ENABLE_TESTS=OFF -DSPIRV_CROSS_SKIP_INSTALL=ON
+          cmake --build "$TOOLS_DIR/SPIRV-Cross/build" --target spirv-cross -j"$(nproc)"
+          cp "$TOOLS_DIR/SPIRV-Cross/build/spirv-cross" "$BIN_WRAP/spirv-cross"
+          echo "spirv-cross pinned commit $SPIRV_COMMIT :"
+          "$BIN_WRAP/spirv-cross" --revision
+          echo "DM_SPIRV_CROSS_COMMIT=$SPIRV_COMMIT" >> "$GITHUB_ENV"
+
           python3 win/sdk/extract_xip.py "$XIP_FILE" "$SDK_OUT"
           IOS_SDK=$(find "$SDK_OUT" -maxdepth 1 -type d -name "iPhoneOS*.sdk" | sort -r | head -n 1)
           if [ -z "$IOS_SDK" ]; then
@@ -401,9 +425,9 @@ jobs:
           # win/build_ipa_windows.py (the Linux driver route) finds the Metal
           # tools and SDK through win/toolchain.json / NXW_* settings
           METAL_ROOT="$(dirname "$(dirname "$METAL_EXE")")"
-          python3 - "$METAL_ROOT" "$IOS_SDK" "$WINEPREFIX" <<'PYEOF'
+          python3 - "$METAL_ROOT" "$IOS_SDK" "$WINEPREFIX" "$BIN_WRAP" <<'PYEOF'
           import json, sys
-          cfg = {"metal_tools": sys.argv[1], "ios_sdk": sys.argv[2],
+          cfg = {"metal_tools": sys.argv[1], "ios_sdk": sys.argv[2], "spirv_cross_dir": sys.argv[4],
                  "wineprefix": sys.argv[3], "bundle_prefix": "org.nxnativewindows"}
           open("win/toolchain.json", "w", encoding="utf-8").write(json.dumps(cfg))
           print("win/toolchain.json:", cfg)
@@ -482,7 +506,7 @@ jobs:
               --package "$PACKAGE_VERSION" \
               --platform ios \
               --gpu none \
-              --allow-other-metal \
+              --allow-other-metal --allow-other-spirv-cross \
               --romfs separate \
               --keep-extracted \
               --out "$IPA_PATH"
@@ -492,7 +516,7 @@ jobs:
               --package "$PACKAGE_VERSION" \
               --platform ios \
               --gpu none \
-              --allow-other-metal \
+              --allow-other-metal --allow-other-spirv-cross \
               --romfs separate \
               --keep-extracted \
               --out "$IPA_PATH"
