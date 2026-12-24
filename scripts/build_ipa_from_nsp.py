@@ -16,6 +16,10 @@
 #   or in a terminal: python3 scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> [options] (values given on the command line override "Settings", -h lists every option;
 #   without keyboard input a missing value is not asked for but reported as an error; exit code 0 on success, 1 on error, 130 when interrupted). Command-line options entered in Spyder's run configuration work the same way.
 # Uses only three things: this repository, a folder holding one game's NSPs (the base game, with or without an update; DLC NSPs, when present, are packed too and unlock the add-on content already in the game), and prod.keys.
+# --existing-build --title-id <id> instead takes a folder already extracted (the stage folder holding <id>_build, or that folder itself, with extract/<version>/{ExeFS/, RomFS.img}
+#   as nx_extract --romfs-image writes it; win/stage_extracted.py synthesises that layout from a prepared archive's exefs/ + romfs.romfs): no NSPs and no prod.keys are needed, the
+#   game must have a profile in dm/games (no survey in this mode), and the build starts at the rewrite. A profile without committed shader tables gets a shader-only working
+#   profile under <id>_build/profile, whose tables the split writes from this build's own files.
 #   The newest version in the folder is packed. A version the profile registers (with every version in its shader_versions in the folder) is built from the profile as it is; any other
 #   version (the base game alone, another update) from a profile derived from it in <id>_build/profile: the same settings, and the version's own shaders (derive_profile).
 # Every intermediate file is under <id>_build/ in the NSP folder: nsp/ (NSZ / XCZ files converted to NSP / XCI with nsz -D, kept for the next build; pip install nsz, or an nsz 5.0 or later executable on PATH), extract/ (the extracted game files, kept for the next build unless KEEP_EXTRACTED / --no-keep-extracted), aoc/ (one RomFS image per DLC index), tools/ (nx_extract, and the Mac host for a run-time shader capture), patched_*/, shader/ (shader package and caches, kept so the next build is fast), logs/ (each step's full output), tmp/, ipa/. The finished IPA also goes to the NSP folder by default.
@@ -2072,6 +2076,10 @@ def parse_args(argv):
                     '(dm/gfx/tools/dmsh_chain.lock, Xcode 27.1) instead of stopping; such shaders can render wrong pictures')
     ap.add_argument('--profile-out', help='where the provisional profile goes (default: <NSP folder>/<title ID>_build/profile)')
     ap.add_argument('--provisional', action='store_true', help='build from a provisional profile even when dm/games has one for the game (tests the guesses)')
+    ap.add_argument('--existing-build', action='store_true', help='the folder is an already-extracted build (the stage folder holding <title ID>_build, or that folder itself, with '
+                    'extract/<version>/{ExeFS/, RomFS.img}) instead of a folder of NSPs: no packages and no prod.keys are needed, the game must have a profile in dm/games, '
+                    'and the build starts at the rewrite (needs --title-id; -p gives the extracted version, default: the profile\'s package)')
+    ap.add_argument('--title-id', help='--existing-build: the base game title ID, 16 hex digits (cross-checked against main.npdm\'s program ID when readable)')
     ap.add_argument('--no-heap-check', action='store_true', help='a provisional profile: skip the heap check and the address region check on the Mac (the alias / heap split stays a guess); a derived profile: skip the address region check')
     ap.add_argument('--progress', choices=('auto', 'bar', 'lines', 'json', 'off'), help='stage lines on the console: bar = one line per stage, redrawn in place; lines = a plain line every BEAT seconds; json = newline-delimited JSON events (no prompts); off = only each stage\'s start and end '
                     '(default: the PROGRESS setting; auto = bar in a terminal or Spyder, lines when the output goes to a file or a pipe)')
@@ -2132,6 +2140,26 @@ def report_profile_status(g, reg, pkg_ver, derived, provisional, artifact='IPA',
         say(f'  bring-up on the Mac: DM_GAMES_DIR="{g.dir.parent}" make -C dm/host GAME={g.id} dmhost, see docs/agents')
 
 
+def existing_extraction(nsp_dir, app, g, pkg_ver):
+    """--existing-build: (work, extraction) for a folder already extracted: nsp_dir is the stage folder holding <id>_build or that folder itself, and the extraction is
+    extract/<version>/ as nx_extract --romfs-image writes it (ExeFS/ + RomFS.img; win/stage_extracted.py synthesises it from a prepared archive). Validates what the
+    downstream stages read: main, main.npdm, every profile module, the RomFS and its marker, and main.npdm's program ID against the title ID when readable"""
+    work = nsp_dir if nsp_dir.name == f'{g.id}_build' else nsp_dir / f'{g.id}_build'
+    if not work.is_dir(): raise BuildError(f'--existing-build: no {g.id}_build folder in {nsp_dir} (give the stage folder holding it, or the folder itself)')
+    d = work / 'extract' / pkg_ver
+    missing = [f'ExeFS/{m}' for m in dict.fromkeys(['main', 'main.npdm'] + g.words('modules')) if not (d / 'ExeFS' / m).is_file()]
+    if missing: raise BuildError(f'--existing-build: {d} lacks {", ".join(missing)} (stage the prepared archive first, e.g. win/stage_extracted.py)')
+    if not (d / 'RomFS.img').is_file() and not (d / 'RomFS').is_dir():
+        raise BuildError(f'--existing-build: {d} holds neither RomFS.img nor a RomFS folder (stage the prepared archive first, e.g. win/stage_extracted.py)')
+    marker = g.get('romfs_marker', '')
+    if marker and not (rfs.source(d) / marker).exists():
+        raise BuildError(f'--existing-build: the RomFS of {d} has no {marker} (the profile\'s romfs_marker): wrong game, version or RomFS image?')
+    program = pg.npdm(d / 'ExeFS/main.npdm')[1]
+    if program and program != app and program != g.title_id:
+        raise BuildError(f'--existing-build: main.npdm\'s program ID is {program:016X}, not --title-id {app:016X}')
+    return work, d
+
+
 def main(args=None):
     args = args or parse_args([])
     PROG.mode = progress_mode(args.progress or PROGRESS)
@@ -2158,10 +2186,18 @@ def main(args=None):
     if romfs_mode not in ('bundle', 'separate'): raise BuildError(f'ROMFS / --romfs must be bundle or separate: {romfs_mode}')
     if romfs_mode == 'separate' and mac: raise BuildError(f'--romfs separate keeps the game files off the iPhone app: it cannot be combined with --platform {platform}, which runs from the extracted files')
     if romfs_mode == 'separate' and not keep: raise BuildError('--romfs separate requires --keep-extracted: the image must remain available for the one-time transfer to the phone')
-    nsp_dir = Path(os.path.expanduser(args.nsp_dir or NSP_DIR or ask('NSP folder: ', 'the NSP folder'))).resolve()
-    keys = Path(os.path.expanduser(args.keys or PROD_KEYS or ask('path of prod.keys: ', 'prod.keys (-k)'))).resolve()
+    existing = args.existing_build   # an already-extracted build instead of NSPs: no packages, no prod.keys, no survey (the profile must exist)
+    if existing and not args.title_id: raise BuildError('--existing-build needs --title-id <base game title ID, 16 hex digits>')
+    if args.title_id and not existing: raise BuildError('--title-id only goes with --existing-build (a folder of NSPs names its game itself)')
+    if existing and not re.fullmatch(r'[0-9A-Fa-f]{16}', args.title_id): raise BuildError(f'--title-id takes 16 hex digits: {args.title_id}')
+    if existing and (args.survey_only or SURVEY_ONLY): raise BuildError('--existing-build cannot be combined with --survey-only: the survey reads the NSPs')
+    if existing and (args.provisional or PROVISIONAL): raise BuildError('--existing-build cannot be combined with --provisional: it builds from the game\'s registered profile')
+    nsp_dir = Path(os.path.expanduser(args.nsp_dir or NSP_DIR or ask('existing build folder: ' if existing else 'NSP folder: ', 'the existing build folder' if existing else 'the NSP folder'))).resolve()
+    keys = None
+    if not existing or args.keys or PROD_KEYS:   # existing-build mode never prompts for prod.keys; a given -k is still checked
+        keys = Path(os.path.expanduser(args.keys or PROD_KEYS or ask('path of prod.keys: ', 'prod.keys (-k)'))).resolve()
     if not nsp_dir.is_dir(): raise BuildError(f'not a folder: {nsp_dir}')
-    if not keys.is_file(): raise BuildError(f'no such file: {keys}')
+    if keys is not None and not keys.is_file(): raise BuildError(f'no such file: {keys}')
     sys.path.insert(0, str(repo / 'dm/games')); import game as gamemod   # game profiles
     global pg; import profile_guess as pg   # dm/games: a provisional profile's keys from the game files and from the heap check
     sys.path.insert(0, str(repo / 'dm/tools')); global nacp; import nacp   # the game name in the NSP's control data
@@ -2173,49 +2209,69 @@ def main(args=None):
     configure_dotnet(env)
     env.setdefault('J', str(os.cpu_count() or 8))   # shader_split.py's and dmsh_build.py's workers (their default is 8)
     py = sys.executable
-    app, fam = scan_nsps(nsp_dir)
-    fam = decompress_nsz(nsp_dir, app, fam, keys, env)
-    force =args.provisional or PROVISIONAL   # a provisional profile even when dm/games has one (testing the guesses)
-    g, provisional, shadowed = None if force else gamemod.by_title(app), False, False
-    alias = None if force or g else same_build(nsp_dir, app, fam, keys, repo, env)   # a known build under another title ID: packed from a profile derived from that build's
-    if alias:
-        g = alias[0]; say(f'no game profile for {app:016X}, but its main build {alias[2]} is game profile {g.id}\'s {alias[1]} ({g.get("name", "")}) under another title ID')
-    if g is None:   # no game profile: survey, then (unless --survey-only) a provisional profile outside the repository and a best-effort IPA
-        missing = [m for m in ('lz4.block', 'capstone') if not _importable(m)]
-        if missing: raise BuildError(f'the current Python ({sys.executable}) is missing modules: {", ".join(missing)}')
-        if not shutil.which('dotnet', path=env['PATH']): raise BuildError('dotnet not found (.NET SDK 10)')
-        pdir = Path(os.path.expanduser(args.profile_out or PROFILE_OUT)).resolve() if (args.profile_out or PROFILE_OUT) else nsp_dir / f'{app:016X}_build' / 'profile'
-        if not (args.survey_only or SURVEY_ONLY): rmtree(derived_key(pdir / f'{app:016X}'))
-        if (pdir / f'{app:016X}' / 'game.tsv').exists() and not (args.survey_only or SURVEY_ONLY):
-            say(f'no game profile for {app:016X}: reusing the provisional profile from the last run (delete it to survey again)')
-        else:
-            facts = survey(nsp_dir, app, fam, keys, repo, py, env)
-            if args.survey_only or SURVEY_ONLY: return
-            facts['survey'] = str(nsp_dir / f'{app:016X}_survey' / 'survey.md')
-            write_profile(pdir / f'{app:016X}', app, facts)
-        # the profile folder joins the search path of game.py, which the shader tools, make and build_ipa.sh all use (DM_GAMES_DIR)
-        os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join([str(pdir)] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(pdir)])
-        if force and gamemod.by_title(app):   # dm/games has the game too: every tool (game.py, make, build_ipa.sh) takes the provisional profile first (DM_GAMES_FIRST)
-            os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'; shadowed = True
-        g, provisional = gamemod.load(f'{app:016X}'), True
-        say('[RED] provisional game profile: values guessed from the survey, the game may not boot; bring it up per docs/agents after packing')
-    say(f'game profile: {g.id}{" (provisional: " + str(g.dir) + ")" if provisional else ""}')
-    builds, need = g.builds(), g.words('shader_versions')
-    have, derived = nsp_versions(fam, builds), False
-    if provisional:   # the version the survey saw
-        pkg_ver = args.package or PACKAGE or g.get('package')
-        if pkg_ver not in builds: raise BuildError(f"the version to pack (-p / PACKAGE) must be one the game profile registers: {', '.join(builds)}")
-    else:   # the newest version in the folder, or the one asked for. The profile is used as it is for a version it registers when every version its shader tables were made from is there;
-        # any other version (no update, another update) is packed from a profile derived from it (derive_profile), with its own shaders
-        pkg_ver = args.package or PACKAGE or max(have, key=vnum)
-        if pkg_ver not in have: raise BuildError(f'the version to pack (-p / PACKAGE) is not in the folder, which holds {", ".join(sorted(have, key=vnum))}')
+    own_tables = False   # the shader tables come from this build's split (a provisional/derived profile, or a registered profile without committed tables)
+    game_dir = None
+    if existing:
+        app = int(args.title_id, 16)
+        fam = {'base': None, 'updates': [], 'dlc': []}
+        g, provisional, shadowed, alias = gamemod.by_title(app), False, False, None
+        if g is None: raise BuildError(f'--existing-build: no game profile for {app:016X} in dm/games (this mode does not survey: add the profile first)')
+        say(f'game profile: {g.id}')
+        builds, need = g.builds(), g.words('shader_versions')
+        pkg_ver = args.package or PACKAGE or g.get('package', '')
+        if not pkg_ver: raise BuildError('--existing-build needs the extracted version: -p / --package (the profile registers no package version)')
+        work_hint, game_dir = existing_extraction(nsp_dir, app, g, pkg_ver)
+        nsp_dir = work_hint.parent   # the stage folder, whether the folder given was it or <id>_build itself
+        derived = False
         if pkg_ver not in builds:
             registered_builds = ", ".join(f'{v} {b["display"]}' for v, b in builds.items())
             derived = f'{pkg_ver} is not a version game profile {g.id} registers ({registered_builds})'
-        elif not all(v in have for v in need): derived = f'the folder has no {", ".join(v for v in need if v not in have)}, whose files game profile {g.id}\'s shader tables were made from'
-        if alias and not derived: derived = f'title {app:016X} is not game profile {g.id}\'s title {g.title_id:016X}'
-        if derived: say(f'{derived}: packing {pkg_ver} from a profile derived from it')
-    versions = [pkg_ver] if derived else need + ([pkg_ver] if pkg_ver not in need else [])
+            say(f'{derived}: packing {pkg_ver} from a profile derived from it')
+        own_tables = need != [pkg_ver]   # only this version is staged: tables made from other versions cannot be checked against it
+    else:
+        app, fam = scan_nsps(nsp_dir)
+        fam = decompress_nsz(nsp_dir, app, fam, keys, env)
+        force =args.provisional or PROVISIONAL   # a provisional profile even when dm/games has one (testing the guesses)
+        g, provisional, shadowed = None if force else gamemod.by_title(app), False, False
+        alias = None if force or g else same_build(nsp_dir, app, fam, keys, repo, env)   # a known build under another title ID: packed from a profile derived from that build's
+        if alias:
+            g = alias[0]; say(f'no game profile for {app:016X}, but its main build {alias[2]} is game profile {g.id}\'s {alias[1]} ({g.get("name", "")}) under another title ID')
+        if g is None:   # no game profile: survey, then (unless --survey-only) a provisional profile outside the repository and a best-effort IPA
+            missing = [m for m in ('lz4.block', 'capstone') if not _importable(m)]
+            if missing: raise BuildError(f'the current Python ({sys.executable}) is missing modules: {", ".join(missing)}')
+            if not shutil.which('dotnet', path=env['PATH']): raise BuildError('dotnet not found (.NET SDK 10)')
+            pdir = Path(os.path.expanduser(args.profile_out or PROFILE_OUT)).resolve() if (args.profile_out or PROFILE_OUT) else nsp_dir / f'{app:016X}_build' / 'profile'
+            if not (args.survey_only or SURVEY_ONLY): rmtree(derived_key(pdir / f'{app:016X}'))
+            if (pdir / f'{app:016X}' / 'game.tsv').exists() and not (args.survey_only or SURVEY_ONLY):
+                say(f'no game profile for {app:016X}: reusing the provisional profile from the last run (delete it to survey again)')
+            else:
+                facts = survey(nsp_dir, app, fam, keys, repo, py, env)
+                if args.survey_only or SURVEY_ONLY: return
+                facts['survey'] = str(nsp_dir / f'{app:016X}_survey' / 'survey.md')
+                write_profile(pdir / f'{app:016X}', app, facts)
+            # the profile folder joins the search path of game.py, which the shader tools, make and build_ipa.sh all use (DM_GAMES_DIR)
+            os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join([str(pdir)] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(pdir)])
+            if force and gamemod.by_title(app):   # dm/games has the game too: every tool (game.py, make, build_ipa.sh) takes the provisional profile first (DM_GAMES_FIRST)
+                os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'; shadowed = True
+            g, provisional = gamemod.load(f'{app:016X}'), True
+            say('[RED] provisional game profile: values guessed from the survey, the game may not boot; bring it up per docs/agents after packing')
+        say(f'game profile: {g.id}{" (provisional: " + str(g.dir) + ")" if provisional else ""}')
+        builds, need = g.builds(), g.words('shader_versions')
+        have, derived = nsp_versions(fam, builds), False
+        if provisional:   # the version the survey saw
+            pkg_ver = args.package or PACKAGE or g.get('package')
+            if pkg_ver not in builds: raise BuildError(f"the version to pack (-p / PACKAGE) must be one the game profile registers: {', '.join(builds)}")
+        else:   # the newest version in the folder, or the one asked for. The profile is used as it is for a version it registers when every version its shader tables were made from is there;
+            # any other version (no update, another update) is packed from a profile derived from it (derive_profile), with its own shaders
+            pkg_ver = args.package or PACKAGE or max(have, key=vnum)
+            if pkg_ver not in have: raise BuildError(f'the version to pack (-p / PACKAGE) is not in the folder, which holds {", ".join(sorted(have, key=vnum))}')
+            if pkg_ver not in builds:
+                registered_builds = ", ".join(f'{v} {b["display"]}' for v, b in builds.items())
+                derived = f'{pkg_ver} is not a version game profile {g.id} registers ({registered_builds})'
+            elif not all(v in have for v in need): derived = f'the folder has no {", ".join(v for v in need if v not in have)}, whose files game profile {g.id}\'s shader tables were made from'
+            if alias and not derived: derived = f'title {app:016X} is not game profile {g.id}\'s title {g.title_id:016X}'
+            if derived: say(f'{derived}: packing {pkg_ver} from a profile derived from it')
+    versions = [pkg_ver] if existing or derived else need + ([pkg_ver] if pkg_ver not in need else [])
     out_ipa = Path(os.path.expanduser(args.out or OUT_IPA)).resolve() if (args.out or OUT_IPA) else nsp_dir / g.get('ipa')   # by default in the NSP folder, next to the NSPs and <id>_build/
     if shadowed and not (args.out or OUT_IPA): out_ipa = out_ipa.with_name(out_ipa.stem + '-provisional.ipa')   # never over the IPA of the game's real profile
     if mac_pack and (args.out or OUT_IPA) and out_ipa.suffix != '.app': raise BuildError(f'the Mac app (-o / OUT_IPA) must end in .app: {out_ipa}')
@@ -2240,20 +2296,24 @@ def main(args=None):
     env.update(DM_GAME=g.id, DM_ROOT=str(work), WORK=str(work / 'tmp'))
     logs = work / 'logs'
     check_prereqs(env, xlate, mac)
-    picks = pick_nsps(fam, have, versions)
+    picks = {} if existing else pick_nsps(fam, have, versions)
 
     ex = work / 'extract'; ex.mkdir(parents=True, exist_ok=True); (work / 'tmp').mkdir(exist_ok=True)
-    gb = extract_bytes(picks, False) / 2**30 + 6   # every merged image is complete, including on APFS; shader cache + slack
-    if free_gb(work) < gb and not all((ex / v).exists() for v in versions): raise BuildError(f'less than {gb:.0f} GB free on the volume of {work}')
+    if not existing:
+        gb = extract_bytes(picks, False) / 2**30 + 6   # every merged image is complete, including on APFS; shader cache + slack
+        if free_gb(work) < gb and not all((ex / v).exists() for v in versions): raise BuildError(f'less than {gb:.0f} GB free on the volume of {work}')
     heapck = provisional and HEAP_CHECK and not args.no_heap_check and not heap_checked(g)   # the heap check, when the game needs one (once per provisional profile: it stamps the profile)
-    PROG.plan(1 + len(versions) + bool(fam['dlc']) + 4 - (prepare_xcode or (mac and not mac_pack)))   # prepare Xcode (a Mac-only build: the Mac host) replaces app build + IPA pack with one stage (a Mac app: Mac host + Mac app)
-    PROG.stage('build nx_extract')
-    nx = build_nx_extract(repo, work, logs, env)
-    PROG.end()
-    dirs = {}
-    for ver in versions:   # each merged version streams directly into its own image
-        b, u = picks[ver]
-        dirs[ver] = extract(nx, keys, ex, ver, b, u, None, logs, g)
+    PROG.plan((0 if existing else 1 + len(versions) + bool(fam['dlc'])) + 4 - (prepare_xcode or (mac and not mac_pack)))   # prepare Xcode (a Mac-only build: the Mac host) replaces app build + IPA pack with one stage (a Mac app: Mac host + Mac app)
+    nx, dirs = None, {}
+    if existing:
+        dirs = {pkg_ver: game_dir}   # staged and validated above; no nx_extract, no extraction, no DLC
+    else:
+        PROG.stage('build nx_extract')
+        nx = build_nx_extract(repo, work, logs, env)
+        PROG.end()
+        for ver in versions:   # each merged version streams directly into its own image
+            b, u = picks[ver]
+            dirs[ver] = extract(nx, keys, ex, ver, b, u, None, logs, g)
     bad = [] if derived else [f'{v}: {x}' for v in versions for x in build_mismatch(dirs[v], v, g)]   # every module's build ID must be the one the profile registers for its version
     if bad and provisional: raise BuildError(f'not the builds provisional game profile {g.id} registers: {"; ".join(bad)}')
     if bad:   # files of other builds under a registered version's tag: packed like any other version
@@ -2268,7 +2328,22 @@ def main(args=None):
         os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'
         g = gamemod.load(g.id)
         say(f'derived game profile for {pkg_ver} ({disp}): {g.dir}')
-    sv = versions if derived else need   # the versions whose files the shaders come from
+    own_tables = own_tables or bool(provisional or derived)
+    if not g.table('shader_map.tsv').is_file():
+        # A registered profile without committed shader tables (an extracted build of a game whose tables were never committed): the split cannot check
+        # against tables that do not exist, so it writes its own into a shader-only working profile under <id>_build/profile, seeded with the empty
+        # tables. Registered rows and cuts are preserved; this is not provisional (no heap check, no capture wanted-set, no profile warning)
+        pdir = Path(os.path.expanduser(args.profile_out or PROFILE_OUT)).resolve() if (args.profile_out or PROFILE_OUT) else work / 'profile'
+        if g.dir.resolve() != (pdir / g.id).resolve():
+            derive_profile(g, pdir / g.id, pkg_ver, dirs[pkg_ver], g.words('modules'), app, shader_only=True)
+            os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join([str(pdir)] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(pdir)])
+            os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'
+            g = gamemod.load(g.id)
+        for n, text in EMPTY_TABLES.items():
+            if not g.table(n).exists(): g.table(n).write_text(text, encoding='utf-8')
+        own_tables = True
+        say(f'game profile {reg.id} has no committed shader tables: the split writes this build\'s own into {g.dir}')
+    sv = [pkg_ver] if existing else versions if derived else need   # the versions whose files the shaders come from
     game = dirs[pkg_ver]
     # how the shaders are got follows from the packed version's files (profile_guess.py shader_sources): the graphics API, and the shaders made only at run time
     src = pg.build_sources(game / 'ExeFS', rfs.source(game), g.words('modules'))
@@ -2283,11 +2358,12 @@ def main(args=None):
     for on, k in ((glslc, 'glslc_capture'), (vkcap, 'vk_capture'), (glcap, 'gl_capture'), (uedec, 'ue_decode'), (gfx == 'nvn' and src['oodle_packs'][0], 'oodle_packs'), (gfx == 'nvn' and src['ue_legacy'][0], 'ue_legacy')):
         if on: say(src[k][1])
     PROG.add(glslc + vkcap + glcap + uedec + (gfx == 'nvn'))
-    aoc = extract_aoc(nx, keys, repo, work, app, fam, logs)
+    aoc = None if existing else extract_aoc(nx, keys, repo, work, app, fam, logs)
     dlc_roms = sorted(p for p in aoc.iterdir() if p.is_dir() or p.suffix == '.img') if aoc else []
-    base = next((dirs[v] for v in versions if picks[v][1] is None), dirs[versions[0]])   # the folder the base game was extracted to alone
+    base = game if existing else next((dirs[v] for v in versions if picks[v][1] is None), dirs[versions[0]])   # the folder the base game was extracted to alone
     # the app name and bundle ID both come from the base NSP: the game name in its control data, and a bundle ID from its title ID; a setting / the command line overrides them
-    app_name = args.app_name or APP_NAME or nacp.name(base / 'control.nacp')
+    # (an existing build may hold no control data: the profile's name, then the title ID, stand in)
+    app_name = args.app_name or APP_NAME or nacp.name(base / 'control.nacp') or (g.get('name', '') or f'{app:016X}' if existing else '')
     if not app_name and not (mac and not mac_pack): raise BuildError(f'no game name in the base extraction ({base / "control.nacp"}; an older extraction did not save it: delete extract/ and run again, or give --app-name)')
     bundle_id = args.bundle_id or BUNDLE_ID or saved_signing.get('PRODUCT_BUNDLE_IDENTIFIER') or f'org.nxnative.{app:016x}'
     team_id = args.team_id or TEAM_ID or env.get('DM_TEAM_ID') or saved_signing.get('DEVELOPMENT_TEAM') or '0000000000'
@@ -2295,7 +2371,7 @@ def main(args=None):
         try: xcode_projects.check_bundle_id(workspace, project, bundle_id)
         except ValueError as e: raise BuildError(str(e)) from e
     # the app version is the packed game's display version: the update's control data when an update is packed (nx_extract saves it next to the RomFS), else the base game's
-    app_version = nacp.version(game / 'control.nacp') or nacp.version(base / 'control.nacp')
+    app_version = nacp.version(game / 'control.nacp') or nacp.version(base / 'control.nacp') or (reg.builds().get(pkg_ver, {}).get('display') if existing else '')
     if mac_pack and not (args.out or OUT_IPA): out_ipa = nsp_dir / f'{mac_app_name(app_name)}{"-provisional" if shadowed else ""}.app'
     if not mac or mac_pack: say(f'app name: {app_name}; version: {app_version or "1.0"}; bundle ID: {bundle_id}' + (f'; app: {out_ipa}' if mac_pack else ''))
     # the game language: Horizon gives the game one of the languages its control data lists (the packed version's, which an update may extend), so the one packed must be among them
@@ -2327,7 +2403,7 @@ def main(args=None):
     else:
         # Trinity packs and legacy Unreal paks: the split decodes them with the packed version's own decoder (Oodle, LZ5), in the Mac host built for the profile
         oodle = (lambda: {'DM_OODLE_HOST': str(build_mac_host(repo, work / 'tools/dmhost', env, logs, g)), 'DM_OODLE_MODULES': str(patched)}) if src['oodle_packs'][0] or src['ue_legacy'][0] else None
-        own = bool(provisional or derived)   # the shader tables come from this build's split (the profile's are checked otherwise)
+        own = own_tables   # the shader tables come from this build's split (the profile's are checked otherwise)
         def derive_shader_tables(reason):   # called only after the strict DLC-only or additive-compute comparison passed
             nonlocal g, derived
             assert g is not None
