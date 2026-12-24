@@ -176,7 +176,8 @@ class OodleHost:
         except (BrokenPipeError, struct.error): got = None
         if got != n:
             self.err.seek(0)
-            raise ValueError(f'the game\'s Oodle in the Mac host failed on a {len(comp)} → {n} byte stream; ---- host output ----\n' + self.err.read().decode(errors='replace')[-3000:])
+            host = ' | '.join(self.err.read().decode(errors='replace')[-1500:].splitlines()) or '(no host output: the decoder host died before logging)'
+            raise ValueError(f'the game\'s Oodle in the Mac host failed on a {len(comp)} → {n} byte stream (head {comp[:8].hex()}); host output: {host}')
         self.n += 1
         return self.p.stdout.read(n)
     def close(self):

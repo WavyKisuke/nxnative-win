@@ -1543,7 +1543,11 @@ def oodle(comp, n):
         got = struct.unpack('<Q', p.stdout.read(8))[0]
     except (BrokenPipeError, struct.error): got = None
     if got != n:
-        err.seek(0); red(f'the game\'s decoder in the Mac host failed on a {len(comp)} → {n} byte stream; ---- host output ----\n' + err.read().decode(errors='replace')[-3000:])
+        err.seek(0)
+        # One line: the NSP script surfaces this red line in the build log, and a multi-line host output was cut at its first line there
+        # (Guilty Gear run #6: the decoder host had died at startup and the log showed an empty "host output")
+        host = ' | '.join(err.read().decode(errors='replace')[-1500:].splitlines()) or '(no host output: the decoder host died before logging)'
+        red(f'the game\'s decoder in the Mac host failed on a {len(comp)} → {n} byte stream (head {comp[:8].hex()}); host output: {host}')
     return p.stdout.read(n)
 
 def trinity_shaders(path, rel, packs, out):
@@ -1582,7 +1586,8 @@ def ue_legacy_jobs(files, parts=64, mains=()):
     for p, r in sorted(paks, key=lambda x: (x[1].endswith('_P.pak'), x[1])):   # patch paks last, so they replace; one view per pak folder (one per version given)
         print(f'{r}: {uepak.pak_diagnostic(p)}; opening', flush=True)   # before the key search, so a failure log still names the pak's shape
         pk, source = uepak.open_pak(p, mains); keys[p] = pk.key   # mains are paths: uepak also searches the ExeFS modules beside each main if main yields no key
-        print(f'{r}: {len(pk.files)} files; {source}', flush=True)
+        methods = collections.Counter((pk.entry(name).get('method') or 'stored') for name in pk.files) if pk.version in uepak.LEGACY else {}
+        print(f'{r}: {len(pk.files)} files; {source}' + (f'; entry compression {dict(methods)}' if methods else ''), flush=True)
         for name in pk.files:
             key = (os.path.dirname(p), os.path.normpath(pk.mount + name))
             if pk.entry(name).get('deleted'): view.pop(key, None)
