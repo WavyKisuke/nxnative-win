@@ -93,6 +93,42 @@ class Shim(unittest.TestCase):
         self.assertIn("build_app.py', 'out.ipa']", r.stderr)
 
 
+class OodleEmu(unittest.TestCase):
+    def module(self, name, oodle=False, exports=None):
+        # A synthetic module image: MOD0 + .eh_frame_hdr (two functions) + read-only data; with oodle, the function at 0x40
+        # takes the address of "OodleLZ_Decompress" (adrp x0, page 0x1000; add x0, x0, #0), as the library's profiler scope does
+        import types
+        img = bytearray(0x4000)
+        img[0x100:0x104] = b'MOD0'; struct.pack_into('<i', img, 0x110, 0x100)   # MOD0 at 0x100, .eh_frame_hdr at 0x200
+        img[0x201:0x204] = bytes([3, 3, 3])                                     # udata4 encodings, no application
+        struct.pack_into('<II', img, 0x204, 0, 2)
+        struct.pack_into('<IIII', img, 0x20c, 0, 0, 0x40, 0)                    # function starts 0 and 0x40
+        if oodle:
+            img[0x1000:0x1013] = b'OodleLZ_Decompress\0'
+            struct.pack_into('<II', img, 0x40, 0xB0000000, 0x91000000)
+        return types.SimpleNamespace(name=name, img=bytes(img), mod0=0x100, exports=exports or {},
+                                     text_end=0x800, ro_off=0x1000, data_off=0x2000, base=0)
+
+    def test_finder_searches_every_module_main_first(self):
+        import oodle_emu   # importable without Unicorn: only Decoder needs it
+        main, sub = self.module('main'), self.module('subsdk0', oodle=True)
+        mod, kind, off, lzd = oodle_emu.find_decoder([main, sub])
+        self.assertEqual((mod.name, kind, off, lzd), ('subsdk0', 'OodleLZ_Decompress', 0x40, None))
+        mod, kind, off, _ = oodle_emu.find_decoder([self.module('main', oodle=True), sub])
+        self.assertEqual((mod.name, off), ('main', 0x40))
+        mod, kind, off, _ = oodle_emu.find_decoder([self.module('main', exports={'LZ5_decompress_safe': 0x1234}), sub])
+        self.assertEqual((mod.name, kind, off), ('main', 'LZ5_decompress_safe', 0x1234))
+
+    def test_windows_workflows_install_unicorn(self):
+        # The emulated decoder (win/oodle_emu.py) imports Unicorn; a Windows job without it dies at the first compressed
+        # pak entry and every split job reads as unreadable (Guilty Gear universal run #6, 51 files)
+        for wf in ('universal-ipa.yml', 'guilty-gear-windows.yml', 'naruto-storm4-ipa.yml'):
+            text = (REPO / '.github/workflows' / wf).read_text()
+            for line in text.splitlines():
+                if 'pip install lz4' in line: self.assertIn('unicorn', line, f'{wf}: {line.strip()}')
+        self.assertIn("'unicorn'", (WIN / 'doctor.py').read_text())
+
+
 class HostSources(unittest.TestCase):
     def test_matches_makefile(self):
         files, incs = build_app.host_sources(Path('gen/x'))
