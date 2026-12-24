@@ -227,10 +227,24 @@ def _realloc(m):
     return a
 def _free(m): return None
 def _abort(m): m.fault = 'the code called abort'; m.uc.emu_stop()
+def _memchr(m):
+    b = m.read(m.x(0), m.x(2)); i = b.find(bytes([m.x(1) & 0xff]))
+    return m.x(0) + i if i >= 0 else 0
+def _bzero(m):
+    if m.x(1): m.uc.mem_write(m.x(0), bytes(m.x(1)))
+    return None
+def _zero(m): return 0   # atexit / __cxa_atexit / sched_yield / getauxval: nothing to register, yield to, or report in the emulator
+def _clock(m):
+    m.uc.mem_write(m.x(1), bytes(16)); return 0   # clock_gettime: a fixed zero time; a decoder only measures with it
+def _errno(m):
+    if not getattr(m, 'errno_cell', None): m.errno_cell = m.malloc(8)
+    return m.errno_cell
 
 Machine.TRAPS.update({
     'memcpy': _memcpy, 'memmove': _memcpy, '__memcpy_chk': _memcpy, '__memmove_chk': _memcpy, 'memset': _memset, '__memset_chk': _memset,
     'memcmp': _memcmp, 'bcmp': _memcmp, 'strlen': _strlen, 'strcmp': _strcmp, 'strncmp': _strncmp,
     'malloc': _malloc, 'calloc': _calloc, 'realloc': _realloc, 'free': _free, 'aligned_alloc': _aligned, 'memalign': _aligned, 'posix_memalign': _posix_memalign,
-    'abort': _abort,
+    'abort': _abort, '__stack_chk_fail': _abort, 'memchr': _memchr, 'bzero': _bzero,
+    'atexit': _zero, '__cxa_atexit': _zero, 'sched_yield': _zero, 'getauxval': _zero, 'clock_gettime': _clock,
+    '__errno_location': _errno, '__errno': _errno,
 })

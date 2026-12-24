@@ -3,13 +3,14 @@
 # the same wire formats, so shader_split.py, uepak.py and the NSP script's Unreal step use it as they use the Mac host:
 #   DM_OODLE_SERVE=1          requests on stdin (u64 compressed length, u64 decompressed length, the bytes), answers on stdout (u64 bytes decoded, 0 on failure, then the bytes)
 #   DM_OODLE_JOB=<job file>   "DMOJ", u32 count, per record u32 compressed length, u32 raw length, the bytes → <job file>.out: "DMOR", u32 count, per record u32 decoded length (0 = failed), the bytes
-# The decoder is found as the host finds it: main's LZ5_decompress_safe export (DRAGON QUEST XI S), else the one function that takes the address of the string "OodleLZ_Decompress"
-# (Octopath Traveler 0, Pokémon Legends: Z-A), else Oodle's streaming decoder between the two functions that reference "oodlelzcompressors.cpp" (Bayonetta 3).
+# The decoder is found as the host finds it, in main first and then the other modules: an LZ5_decompress_safe export (DRAGON QUEST XI S), else the one function that takes the
+# address of the string "OodleLZ_Decompress" (Octopath Traveler 0, Pokémon Legends: Z-A), else Oodle's streaming decoder between the two functions that reference
+# "oodlelzcompressors.cpp" (Bayonetta 3). It needs Unicorn (pip install unicorn); without it the emulator dies naming that, before serving.
 # Usage (as the host): oodle_emu.py <rewritten modules folder> — the original modules are read from the extraction beside it (<work>/extract/<version>/ExeFS), or NXW_EXEFS
 import os, struct, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import arm64_emu as E
+E = None   # arm64_emu (Unicorn), imported in Decoder: the finder below stays importable and testable without it
 
 
 def log(msg): print(f'[dm] {msg}', file=sys.stderr, flush=True)
@@ -88,34 +89,47 @@ def str_fns(m, starts, needle, whole):
     return sorted(fns)
 
 
+def find_decoder(mods):
+    """(module, kind, offset, streaming offsets or None): the game's own decoder in the loaded modules, main first (hle_oodle.c dec_find, which looks
+    in main only; a decoder linked into a subsdk is the same library). LZ5 by its export, else OodleLZ_Decompress as the one function referencing
+    its name string, else Oodle's streaming decoder between the oodlelzcompressors.cpp references. Dies naming what each module held."""
+    seen = []
+    for m in mods:
+        if 'LZ5_decompress_safe' in m.exports: return m, 'LZ5_decompress_safe', m.exports['LZ5_decompress_safe'], None
+        starts = eh_table(m)
+        fns = str_fns(m, starts, 'OodleLZ_Decompress', True)
+        if len(fns) > 1: die(f'oodle_emu: {len(fns)} functions reference "OodleLZ_Decompress" in {m.name} (expected exactly 1)')
+        if fns: return m, 'OodleLZ_Decompress', fns[0], None
+        src = str_fns(m, starts, 'oodlelzcompressors.cpp', False)
+        leg = str_fns(m, starts, 'OODLE ERROR : OodleLZ_Decompress: asked to decode Legacy compressor', False)
+        seen.append(f'{m.name}: {len(src)} oodlelzcompressors.cpp, {len(leg)} legacy-message references')
+        if len(src) == 2 and len(leg) == 1 and leg[0] == src[0]:
+            create = func_next(starts, src[0], m.text_end); destroy = func_next(starts, create, m.text_end)
+            if func_next(starts, destroy, m.text_end) != src[1]: die(f'oodle_emu: not two functions between the streaming decoder\'s ends in {m.name}')
+            return m, 'OodleLZDecoder_DecodeSome', src[1], (src[0], create, destroy, src[1])
+    die('oodle_emu: no LZ5_decompress_safe export and no "OodleLZ_Decompress" name in any module (' + '; '.join(seen) + ')')
+
+
 class Decoder:
     def __init__(self, patched):
+        global E
+        if E is None:
+            try: import arm64_emu as E
+            except ImportError as e: die(f'oodle_emu: the emulated decoder needs Unicorn ({e}); install it: python -m pip install unicorn')
         exefs = exefs_for(patched)
         self.m = E.Machine(modules(exefs))
-        main = self.m.module('main'); base = main.base
-        self.kind = None
-        if 'LZ5_decompress_safe' in main.exports:
-            self.kind, self.off = 'LZ5_decompress_safe', main.exports['LZ5_decompress_safe']
-            for name in ('malloc', 'free', 'calloc', 'realloc'):   # LZ5 takes its work memory from the game's malloc, which nninitStartup would set up: the emulator's allocator instead
-                for mod in self.m.mods:
-                    if name in mod.exports: self.redirect(mod.base + mod.exports[name], name)
-        else:
-            starts = eh_table(main)
-            fns = str_fns(main, starts, 'OodleLZ_Decompress', True)
-            if len(fns) > 1: die(f'oodle_emu: {len(fns)} functions reference "OodleLZ_Decompress" in main (expected exactly 1)')
-            if fns: self.kind, self.off = 'OodleLZ_Decompress', fns[0]
-            else:
-                src = str_fns(main, starts, 'oodlelzcompressors.cpp', False)
-                leg = str_fns(main, starts, 'OODLE ERROR : OodleLZ_Decompress: asked to decode Legacy compressor', False)
-                if len(src) != 2 or len(leg) != 1 or leg[0] != src[0]:
-                    die(f'oodle_emu: main has no "OodleLZ_Decompress" name and no streaming decoder to find ({len(src)} functions reference oodlelzcompressors.cpp, {len(leg)} the legacy message)')
-                create = func_next(starts, src[0], main.text_end); destroy = func_next(starts, create, main.text_end)
-                if func_next(starts, destroy, main.text_end) != src[1]: die('oodle_emu: not two functions between the streaming decoder\'s ends')
-                self.kind, self.off = 'OodleLZDecoder_DecodeSome', src[1]
-                self.lzd = (base + src[0], base + create, base + destroy, base + src[1])
-        self.fn = base + self.off
+        mod, self.kind, self.off, lzd = find_decoder(self.m.mods)
+        self.mod = mod.name
+        self.lzd = tuple(mod.base + o for o in lzd) if lzd else None
+        # The game's allocator and C library are not set up in the emulator (no nninitStartup): every module export the emulator provides
+        # itself (malloc/free/memcpy/…) jumps to its trap, whatever the decoder kind (LZ5's work memory came from malloc; Oodle's may too)
+        for m in self.m.mods:
+            for name in E.Machine.TRAPS:
+                if name in m.exports: self.redirect(m.base + m.exports[name], name)
+        self.fn = mod.base + self.off
         self.scratch_n = 16 << 20; self.scratch = self.m.malloc(self.scratch_n)
         self.mark = self.m.heap_mark()
+        self.got = None
 
     def redirect(self, addr, name):   # the function at addr jumps to the emulator's trap for name: ldr x16, #8; br x16; .quad trap
         self.m.write(addr, struct.pack('<IIQ', 0x58000050, 0xD61F0200, self.m.trap(name)))
@@ -132,6 +146,7 @@ class Decoder:
             got = m.call(self.fn, c, cl, r, rl, 1, 0, 0, 0, 0, 0, 0, self.scratch, self.scratch_n, 3)   # fuzz safe, no CRC check, silent, unthreaded
             got = got - (1 << 64) if got >= 1 << 63 else got
         else: got = self.lzd_run(c, comp, cl, r, rl)
+        self.got = got
         return m.read(r, rl) if got == rl else None
 
     def lzd_run(self, c, comp, cl, r, rl):
@@ -168,7 +183,7 @@ def read_all(f, n):
 def serve(dec):
     i, o = sys.stdin.buffer, sys.stdout.buffer
     n = bad = 0
-    log(f'DM_OODLE_SERVE: {dec.kind} at main+{dec.off:#x} (emulated ARM64, win/oodle_emu.py), requests on stdin')
+    log(f'DM_OODLE_SERVE: {dec.kind} at {dec.mod}+{dec.off:#x} (emulated ARM64, win/oodle_emu.py), requests on stdin')
     while True:
         h = read_all(i, 16)
         if h is None: break
@@ -180,7 +195,7 @@ def serve(dec):
         except E.EmuError as e: out = None; log(f'[RED] DM_OODLE_SERVE: request {n}: {e}')
         if out is None and rl:
             bad += 1
-            if bad <= 8: log(f'[RED] DM_OODLE_SERVE: request {n} ({cl} → {rl} bytes) failed')
+            if bad <= 8: log(f'[RED] DM_OODLE_SERVE: request {n} ({cl} → {rl} bytes, head {comp[:8].hex()}) failed (decoder returned {dec.got})')
         o.write(struct.pack('<Q', len(out) if out else 0))
         if out: o.write(out)
         o.flush(); n += 1
@@ -189,7 +204,7 @@ def serve(dec):
 
 
 def job(dec, path):
-    log(f'DM_OODLE_JOB: {dec.kind} at main+{dec.off:#x} (emulated ARM64, win/oodle_emu.py)')
+    log(f'DM_OODLE_JOB: {dec.kind} at {dec.mod}+{dec.off:#x} (emulated ARM64, win/oodle_emu.py)')
     with open(path, 'rb') as f, open(path + '.out', 'wb') as out:
         magic, n = struct.unpack('<II', f.read(8))
         if magic != 0x4a4f4d44: die(f'DM_OODLE_JOB: {path} is not a job file')
@@ -202,7 +217,7 @@ def job(dec, path):
             except E.EmuError as e: r = None; log(f'[RED] DM_OODLE_JOB: record {k}: {e}')
             if r is None:
                 bad += 1
-                if bad <= 8: log(f'[RED] DM_OODLE_JOB: record {k} ({cl} → {rl} bytes) failed')
+                if bad <= 8: log(f'[RED] DM_OODLE_JOB: record {k} ({cl} → {rl} bytes, head {comp[:8].hex()}) failed (decoder returned {dec.got})')
                 out.write(struct.pack('<I', 0))
             else: out.write(struct.pack('<I', rl)); out.write(r); total += rl
             if k and k % 2000 == 0: log(f'DM_OODLE_JOB: {k} / {n} records')
