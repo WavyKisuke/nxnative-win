@@ -9,8 +9,9 @@
 # Unreal Engine 5.6 (FINAL FANTASY RESONANCE) has no shader code archive in its pak (FFRS-Switch.pak holds configs only): the cooker converted both libraries into its IoStore container
 #   (FFRS-Switch.utoc / .ucas, Oodle in 64 KB blocks, not encrypted) as one ShaderCodeLibrary chunk each (the tables) and one ShaderCode chunk per group of shaders, every group Oodle-compressed
 #   on its own (Toc, io_archive). Both layers need the game's decoder, which runs in the Mac host's tool mode (OodleHost); the libraries come out as version 2 archives with every shader decoded.
-# The AES key is in main (Unreal embeds it): the 32-byte window of main's read-only or data segment that decrypts the index start to its mount point ("../../../"; Octopath Traveler 0: one window of
-#   116,287 tried). It is only kept in memory, never printed or written.
+# The AES key is in main (Unreal embeds it through UE_REGISTER_ENCRYPTION_KEY): the 32-byte window of main's read-only or data segment that decrypts the index start to its mount point
+#   ("../../../"; Octopath Traveler 0: one window of 116,287 tried), or the two 16-byte literals clang split that array into and the callback loads and stores together (code_keys), or an
+#   encoded copy (base64/hex) in read-only/data. If main yields none, the other ExeFS modules beside it are searched the same way. It is only kept in memory, never printed or written.
 # Pak footer (version 11, the last 0xdd bytes): encryption key GUID (16), encrypted index flag (u8), magic 0x5A6F12E1, version (u32), index offset (u64), index size (u64), index SHA-1 (20),
 #   5 compression method names (32 bytes each).
 # Index: mount point (FString), entry count (i32), path hash seed (u64), path hash index (i32 flag, then u64 offset, u64 size, SHA-1), full directory index (the same, encrypted like the index),
@@ -40,7 +41,7 @@
 #        uepak.py job <RomFS> <main NSO> <work dir> [<Mac host> <rewritten modules>]   the shader code archives of every pak, and an Oodle job of their Oodle-compressed shaders (LZ4 ones
 #                                                                       decoded at once); IoStore shader libraries (UE 5.6) decoded at once through the game's Oodle in the host (OodleHost)
 #        uepak.py finish <work dir> <out dir>                           after the host has run the job: the archives with every shader decoded
-import ctypes, json, os, re, struct, sys
+import base64, ctypes, json, os, re, struct, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import os, open
 
@@ -49,20 +50,24 @@ JOB_MAGIC, OUT_MAGIC = 0x4a4f4d44, 0x524f4d44   # "DMOJ", "DMOR" (hle_oodle.c)
 FREQ = {0: 'vs', 1: 'hs', 2: 'ds', 3: 'ps', 4: 'gs', 5: 'cs'}   # EShaderFrequency (the archive's frequency census: 0 vertex, 3 pixel, 5 compute)
 
 _cc = _evp = None
+_aes_provider_name = None
+_aes_checked = False
 def _aes_ecb(key, data, encrypt=False):
     """AES-256 ECB through CommonCrypto (Mac; the Windows driver shims it onto CNG) or OpenSSL libcrypto (Linux): no Python package needed"""
-    global _cc, _evp
+    global _cc, _evp, _aes_provider_name
     if len(data) % 16: raise ValueError('AES ECB data is not a whole number of blocks')
     if _cc is None and _evp is None:
         try:
             _cc = ctypes.CDLL('/usr/lib/libSystem.B.dylib').CCCrypt
             _cc.restype = ctypes.c_int32
             _cc.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+            _aes_provider_name = 'Windows CNG through the CommonCrypto shim' if sys.platform == 'win32' else 'CommonCrypto'
         except OSError:
             for name in ('libcrypto.so.3', 'libcrypto.so', 'libeay32.dll'):
                 try: _evp = ctypes.CDLL(name); break
                 except OSError: pass
             if _evp is None: raise ValueError('no AES provider: neither CommonCrypto nor OpenSSL libcrypto is loadable')
+            _aes_provider_name = 'OpenSSL libcrypto'
             _evp.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
             _evp.EVP_aes_256_ecb.restype = ctypes.c_void_p
             _evp.EVP_CipherInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
@@ -71,7 +76,9 @@ def _aes_ecb(key, data, encrypt=False):
             _evp.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
     if _cc is not None:
         out = ctypes.create_string_buffer(len(data)); moved = ctypes.c_size_t()
-        if _cc(0 if encrypt else 1, 0, 2, key, len(key), None, data, len(data), out, len(data), ctypes.byref(moved)): raise ValueError('CCCrypt failed')   # AES, ECB, no padding
+        status = _cc(0 if encrypt else 1, 0, 2, key, len(key), None, data, len(data), out, len(data), ctypes.byref(moved))   # AES, ECB, no padding
+        if status: raise ValueError(f'CCCrypt failed with status {status}')
+        if moved.value != len(data): raise ValueError(f'CCCrypt moved {moved.value} of {len(data)} bytes')
         return out.raw[:moved.value]
     ctx = _evp.EVP_CIPHER_CTX_new(); out = ctypes.create_string_buffer(len(data) + 16); n = ctypes.c_int()
     try:
@@ -83,6 +90,20 @@ def _aes_ecb(key, data, encrypt=False):
     finally: _evp.EVP_CIPHER_CTX_free(ctx)
 
 def aes_decrypt(key, data): return _aes_ecb(key, data)
+
+def aes_provider():
+    """The AES provider's name, after a known-vector self-test (FIPS-197 AES-256): a broken Windows CNG shim must fail as itself, not as 'no window of main decrypts it'"""
+    global _aes_checked
+    if not _aes_checked:
+        key, plain = bytes(range(32)), bytes.fromhex('00112233445566778899aabbccddeeff')
+        cipher = bytes.fromhex('8ea2b7ca516745bfeafc49904b496089')
+        try:
+            ok = _aes_ecb(key, plain, encrypt=True) == cipher and aes_decrypt(key, cipher) == plain
+        except Exception as e:
+            raise ValueError(f'AES provider self-test failed ({_aes_provider_name or "unloaded"}): {e}') from None
+        if not ok: raise ValueError(f'AES provider self-test failed ({_aes_provider_name or "unloaded"}): known AES-256 vector does not round-trip')
+        _aes_checked = True
+    return _aes_provider_name or 'unknown AES provider'
 
 _M, _K0, _K1, _K2 = (1 << 64) - 1, 0xc3a5c85c97cb3127, 0xb492b66fbe98f273, 0x9ae16a3b2f90404f
 def _rot(v, s): return ((v >> s) | (v << (64 - s))) & _M if s else v
@@ -196,7 +217,7 @@ def pak_version(f):
     return magic_back(f)[1]
 
 def _footer(f):
-    """(encrypted index, index offset, index size, compression method names by number from 1, version, frozen index, footer hex for diagnostics)"""
+    """(encrypted index, index offset, index size, compression method names by number from 1, version, frozen index, footer hex for diagnostics, encryption key GUID)"""
     back, ver = magic_back(f)
     want = {4: (0x2c,), 8: (0xac, 0xcc), 9: (0xcd,), 11: (0xc8, 0xcc)}.get(ver, ())
     if back not in want:
@@ -205,51 +226,265 @@ def _footer(f):
         raise UnsupportedPak(f'{why}; footer tail {raw.hex()}')
     if ver == 4:
         f.seek(-0x2d, 2); ft = f.read(0x2d); ioff, isz = struct.unpack_from('<QQ', ft, 9)
-        return ft[0], ioff, isz, [LEGACY_METHODS.get(i, f'flags {i}') for i in range(1, 8)], ver, 0, ft.hex()
+        return ft[0], ioff, isz, [LEGACY_METHODS.get(i, f'flags {i}') for i in range(1, 8)], ver, 0, ft.hex(), bytes(16)
     f.seek(-(back + 21), 2); ft = f.read(back + 21); k = 21   # key GUID (16) and the encrypted flag precede the magic, at ft[k - 1]
     ioff, isz = struct.unpack_from('<QQ', ft, k + 8)
     frozen = ft[k + 44] if ver == 9 else 0   # version 9's frozen-index byte sits between the index SHA-1 and the method names
     n0 = k + 44 + (ver == 9); names = 4 if back in (0xac, 0xc8) else 5
     methods = [ft[n0 + 32 * i:n0 + 32 + 32 * i].rstrip(b'\0').decode('latin1') for i in range(names)]
     if ioff + isz > f.seek(0, 2): raise UnsupportedPak(f'pak version {ver}: the index ({isz:#x} bytes at {ioff:#x}) runs past the end of the pak; footer {ft.hex()}')
-    return ft[k - 1], ioff, isz, methods, ver, frozen, ft.hex()
+    return ft[k - 1], ioff, isz, methods, ver, frozen, ft.hex(), ft[k - 17:k - 1]
 
 def footer(f):
     """(encrypted index, index offset, index size, compression method names by number from 1, version)"""
     return _footer(f)[:5]
 
 def pak_diagnostic(path):
-    """One line naming a pak's version, frozen flag, index place and compression method names, for a build log: the first real run of a new pak version shows what it holds"""
-    with open(path, 'rb') as f: enc, ioff, isz, methods, ver, frozen, _ = _footer(f)
-    return f'pak version {ver}, index {"encrypted, " if enc else ""}{isz} bytes at {ioff:#x}{", frozen" if frozen else ""}, compression methods {[m for m in methods if m]}'
+    """One line naming a pak's version, frozen flag, index place, key GUID kind and compression method names, for a build log: the first real run of a new pak version shows what it holds.
+    A zero GUID is Unreal's default embedded key; a nonzero one names a secondary registered key, which may live in another module"""
+    with open(path, 'rb') as f: enc, ioff, isz, methods, ver, frozen, _, guid = _footer(f)
+    return (f'pak version {ver}, index {"encrypted, " if enc else ""}{isz} bytes at {ioff:#x}{", frozen" if frozen else ""}, '
+            f'key GUID {"nonzero" if any(guid) else "zero"}, compression methods {[m for m in methods if m]}')
 
-def find_key(img, lo, hi, pak):
-    """The AES key among main's 32-byte windows (read-only and data segments, 4-aligned, at least 20 distinct bytes): the one that decrypts the index start to a short mount point
-    (a legacy index's FString), or, for a version 9 frozen index, to its mount-point header (a frozen pointer and a sane Num/Max). The key is only kept in memory, never printed"""
+def _index_head(pak):
+    """(footer tuple, first encrypted index bytes): 64 bytes where the index holds them, so a candidate key is checked against the mount point and what follows it,
+    not one block alone. The stored index is padded to a block, so a short index still reads whole blocks"""
     with open(pak, 'rb') as f:
-        _, ioff, isz, _, ver, frozen, _ = _footer(f); f.seek(ioff); blk = f.read(16)
-    for a in range(lo, hi - 32, 4):
+        info = _footer(f); ioff, isz = info[1], info[2]
+        f.seek(ioff); blk = f.read(min(64, (isz + 15) & ~15))
+    return info, blk
+
+def _mount_ok(d, isz):
+    """Whether decrypted index bytes start with a plausible legacy mount point: an FString (UTF-8 or UTF-16) holding a path, then a plausible entry count.
+    Unreal's usual mount is '../../../', but a project can mount elsewhere, so the path's shape is checked, not its prefix"""
+    if len(d) < 16: return False
+    n = struct.unpack_from('<i', d)[0]
+    if n > 0:
+        if n > 512: return False
+        raw = d[4:4 + n]
+        if len(raw) == n and raw[-1:] != b'\0': return False
+        try: mount = (raw[:-1] if len(raw) == n else raw).decode('utf-8')
+        except UnicodeDecodeError: return False
+        at = 4 + n
+    elif n < 0:
+        chars = -n
+        if chars > 512: return False
+        raw = d[4:4 + 2 * chars]
+        try: mount = raw.decode('utf-16-le')
+        except UnicodeDecodeError: return False
+        if len(raw) == 2 * chars:
+            if not mount.endswith('\0'): return False
+            mount = mount[:-1]
+        at = 4 + 2 * chars
+    else:
+        return False
+    if not mount or any(ord(c) < 32 or ord(c) == 127 for c in mount): return False
+    if '/' not in mount and '\\' not in mount and mount not in ('.', '..'): return False
+    if at + 4 <= len(d):
+        count = struct.unpack_from('<i', d, at)[0]
+        if not 0 < count < 5000000: return False
+    return True
+
+def _frozen_head_ok(d, isz):
+    """Whether decrypted index bytes start with a plausible frozen root: mount-point string header, entries array header and directory sparse-array headers,
+    each a frozen pointer into the index with sane Num/Max (frozen_index parses the whole image once a key is accepted)"""
+    if len(d) < 64: return False
+    def header(at, most):
+        packed, num, mx = struct.unpack_from('<qii', d, at)
+        target = at + (packed >> 1)
+        return bool(packed & 1) and 0 < num <= most and num <= mx <= most and 0 <= target < isz
+    return (header(0, 512) and header(16, 5000000) and header(32, 5000000) and header(48, 5000000)
+            and struct.unpack_from('<i', d, 48 + 8)[0] >= struct.unpack_from('<i', d, 32 + 8)[0])
+
+def _key_accepts(key, blk, isz, frozen):
+    d = aes_decrypt(key, blk)
+    return _frozen_head_ok(d, isz) if frozen else _mount_ok(d, isz)
+
+def _sign(v, bits):
+    return v - (1 << bits) if v >> (bits - 1) else v
+
+def code_keys(img, lo, hi):
+    """Candidate keys the UE_REGISTER_ENCRYPTION_KEY callback assembles in code: clang can split the 32-byte array into two 16-byte NEON literals (or four 8-byte
+    literals), load them from adrp pages and store them together to OutKey (x0), so no contiguous 32-byte window of the module holds the key. This reads the
+    text segment ([0, lo)) for that shape: adrp/add address materialisation, ldr q/x from a literal, then stp/str of the loaded registers to [x0] (or a copy of x0).
+    → [candidate key bytes], deduplicated, in code order. Candidates are only ever tested against the pak index; none is printed"""
+    out, seen = [], set()
+    def take(key):
+        if len(key) == 32 and key not in seen: seen.add(key); out.append(key)
+    xval, qload, xload, alias = {}, {}, {}, {0}
+    qstore, xstore = {}, {}
+    text_end = lo if 0 < lo <= len(img) else len(img)
+    for pc in range(0, text_end - 3, 4):
+        ins = struct.unpack_from('<I', img, pc)[0]
+        if ins == 0xD65F03C0:   # ret: a new function starts with no register state worth keeping
+            xval, qload, xload, alias, qstore, xstore = {}, {}, {}, {0}, {}, {}
+            continue
+        if ins & 0x9F000000 == 0x90000000:   # adrp Xd, page
+            rd = ins & 31; imm = _sign(((ins >> 5) & 0x7FFFF) << 2 | (ins >> 29) & 3, 21) << 12
+            xval[rd] = (pc & ~0xFFF) + imm; xload.pop(rd, None); alias.discard(rd); continue
+        if ins & 0xFF800000 == 0x91000000:   # add Xd, Xn, #imm12 (optionally shifted)
+            rd, rn = ins & 31, (ins >> 5) & 31; imm = ((ins >> 10) & 0xFFF) << (12 if ins >> 22 & 1 else 0)
+            if rn in xval: xval[rd] = xval[rn] + imm
+            else: xval.pop(rd, None)
+            xload.pop(rd, None); alias.discard(rd); continue
+        if ins & 0xFFE0FFE0 == 0xAA0003E0:   # mov Xd, Xm (orr Xd, xzr, Xm): an OutKey alias
+            rd, rm = ins & 31, (ins >> 16) & 31
+            if rm in alias: alias.add(rd)
+            else: alias.discard(rd)
+            if rm in xval: xval[rd] = xval[rm]
+            continue
+        if ins & 0xFFC00000 == 0x3DC00000:   # ldr Qt, [Xn, #imm12 scaled by 16]
+            rt, rn, imm = ins & 31, (ins >> 5) & 31, ((ins >> 10) & 0xFFF) * 16
+            if rn in xval and 0 <= xval[rn] + imm <= len(img) - 16: qload[rt] = xval[rn] + imm
+            else: qload.pop(rt, None)
+            continue
+        if ins & 0xFF000000 == 0x9C000000:   # ldr Qt, literal
+            rt, target = ins & 31, pc + _sign((ins >> 5) & 0x7FFFF, 19) * 4
+            if 0 <= target <= len(img) - 16: qload[rt] = target
+            else: qload.pop(rt, None)
+            continue
+        if ins & 0xFFC00000 == 0xF9400000:   # ldr Xt, [Xn, #imm12 scaled by 8]
+            rt, rn, imm = ins & 31, (ins >> 5) & 31, ((ins >> 10) & 0xFFF) * 8
+            if rn in xval and 0 <= xval[rn] + imm <= len(img) - 8: xload[rt] = xval[rn] + imm
+            else: xload.pop(rt, None)
+            continue
+        if ins & 0xFF000000 == 0x58000000:   # ldr Xt, literal
+            rt, target = ins & 31, pc + _sign((ins >> 5) & 0x7FFFF, 19) * 4
+            if 0 <= target <= len(img) - 8: xload[rt] = target
+            else: xload.pop(rt, None)
+            continue
+        if ins & 0xFF800000 == 0xAD000000:   # stp Qt1, Qt2, [Xn, #imm7 scaled by 16]
+            rt, rn, rt2 = ins & 31, (ins >> 5) & 31, (ins >> 10) & 31
+            off = _sign((ins >> 15) & 0x7F, 7) * 16
+            if rn in alias and off == 0 and rt in qload and rt2 in qload:
+                take(img[qload[rt]:qload[rt] + 16] + img[qload[rt2]:qload[rt2] + 16])
+            continue
+        if ins & 0xFFC00000 == 0x3D800000:   # str Qt, [Xn, #imm12 scaled by 16]
+            rt, rn, imm = ins & 31, (ins >> 5) & 31, ((ins >> 10) & 0xFFF) * 16
+            if rn in alias and imm in (0, 16) and rt in qload:
+                qstore[imm] = qload[rt]
+                if 0 in qstore and 16 in qstore:
+                    take(img[qstore[0]:qstore[0] + 16] + img[qstore[16]:qstore[16] + 16]); qstore = {}
+            continue
+        if ins & 0xFF800000 == 0xA9000000:   # stp Xt1, Xt2, [Xn, #imm7 scaled by 8]
+            rt, rn, rt2 = ins & 31, (ins >> 5) & 31, (ins >> 10) & 31
+            off = _sign((ins >> 15) & 0x7F, 7) * 8
+            if rn in alias and off in (0, 16) and rt in xload and rt2 in xload:
+                xstore[off] = xload[rt]; xstore[off + 8] = xload[rt2]
+                if all(k in xstore for k in (0, 8, 16, 24)):
+                    take(b''.join(img[xstore[k]:xstore[k] + 8] for k in (0, 8, 16, 24))); xstore = {}
+            continue
+        if ins & 0xFFC00000 == 0xF9000000:   # str Xt, [Xn, #imm12 scaled by 8]
+            rt, rn, imm = ins & 31, (ins >> 5) & 31, ((ins >> 10) & 0xFFF) * 8
+            if rn in alias and imm in (0, 8, 16, 24) and rt in xload:
+                xstore[imm] = xload[rt]
+                if all(k in xstore for k in (0, 8, 16, 24)):
+                    take(b''.join(img[xstore[k]:xstore[k] + 8] for k in (0, 8, 16, 24))); xstore = {}
+            continue
+    return out
+
+_B64 = re.compile(rb'(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])')
+_HEX = re.compile(rb'(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])')
+_B64_16 = re.compile(rb'(?<![A-Za-z0-9+/]\0)(?:[A-Za-z0-9+/]\0){43}=\0(?![A-Za-z0-9+/=]\0)')
+_HEX_16 = re.compile(rb'(?<![0-9a-fA-F]\0)(?:[0-9a-fA-F]\0){64}(?![0-9a-fA-F]\0)')
+def encoded_keys(img, lo, hi):
+    """Candidate keys stored as text in read-only/data: base64 (44 characters, as DefaultCrypto.ini holds EncryptionKey) or hex (64), plain or UTF-16.
+    The compiled-in key is normally a byte array, so this is a later stage; candidates are deduplicated and only tested against the pak index"""
+    blob = img[lo:hi]; out, seen = [], set()
+    def take(key):
+        if len(key) == 32 and key not in seen: seen.add(key); out.append(key)
+    for m in _B64.finditer(blob):
+        try: take(base64.b64decode(m.group(), validate=True))
+        except Exception: pass
+    for m in _HEX.finditer(blob):
+        try: take(bytes.fromhex(m.group().decode()))
+        except Exception: pass
+    for m in _B64_16.finditer(blob):
+        try: take(base64.b64decode(m.group().decode('utf-16-le'), validate=True))
+        except Exception: pass
+    for m in _HEX_16.finditer(blob):
+        try: take(bytes.fromhex(m.group().decode('utf-16-le')))
+        except Exception: pass
+    return out
+
+def find_key_info(img, lo, hi, pak):
+    """(key, how, [stage counts]) for one module image, or (None, '', counts): code-assembled literals first (cheap, and the shape a contiguous window
+    cannot see), then the contiguous 32-byte windows of read-only/data (4-aligned, at least 20 distinct bytes), then encoded copies. The key is only
+    kept in memory, never printed; the counts name no candidate"""
+    aes_provider()
+    (_, ioff, isz, _, ver, frozen, _, guid), blk = _index_head(pak)
+    counts = []
+    for how, cands in (('code literals', code_keys(img, lo, hi)),):
+        counts.append(f'{how} {len(cands)}')
+        for key in cands:
+            if _key_accepts(key, blk, isz, frozen): return key, how, counts
+    tried = 0
+    for a in range(lo, hi - 31, 4):
         w = img[a:a + 32]
         if len(set(w)) < 20: continue
-        d = aes_decrypt(w, blk)
-        if frozen:
-            packed, num, mx = struct.unpack_from('<qii', d)
-            if packed & 1 and 1 < num < 512 and num <= mx and abs(packed >> 1) < isz: return w
-        elif 0 < struct.unpack_from('<i', d)[0] < 512 and d[4:7] == b'../': return w
-    return None
+        tried += 1
+        if _key_accepts(w, blk, isz, frozen):
+            counts.append(f'windows {tried}')
+            return w, 'contiguous window', counts
+    counts.append(f'windows {tried}')
+    cands = encoded_keys(img, lo, hi)
+    counts.append(f'encoded {len(cands)}')
+    for key in cands:
+        if _key_accepts(key, blk, isz, frozen): return key, 'encoded copy', counts
+    return None, '', counts
+
+def find_key(img, lo, hi, pak):
+    """The AES key embedded in one module image (find_key_info), or None. The key is only kept in memory, never printed"""
+    return find_key_info(img, lo, hi, pak)[0]
+
+_MODULE_CACHE = {}
+def _load_module(path):
+    if path not in _MODULE_CACHE:
+        _MODULE_CACHE[path] = (os.path.basename(path), *nso_image(path))
+    return _MODULE_CACHE[path]
+
+def _module_paths(mains):
+    """The given mains, then the other ExeFS modules beside each (subsdk*, sdk, rtld): a secondary key, or a callback clang placed in another module,
+    is searched only after every given main, so a game whose key is in main behaves exactly as before"""
+    out, seen = [], set()
+    for main in mains:
+        key = main if isinstance(main, tuple) else os.path.abspath(main)
+        if key not in seen: seen.add(key); out.append(main)
+    for main in list(out):
+        if isinstance(main, tuple): continue
+        folder = os.path.dirname(os.path.abspath(main))
+        try: names = sorted(os.listdir(folder))
+        except OSError: continue
+        for name in names:
+            if name == os.path.basename(main) or not re.fullmatch(r'(?:rtld|sdk|subsdk\d+)', name): continue
+            path = os.path.join(folder, name)
+            if os.path.isfile(path) and path not in seen: seen.add(path); out.append(path)
+    return out
 
 def open_pak(path, mains=()):
-    """(Pak, key source): an encrypted index's AES key is found in one of mains (main NSO paths, or (label, image, lo, hi) tuples as nso_image returns), where Unreal
-    embeds it; it is never printed or written. A pak whose index is encrypted and no main yields the key fails loudly naming what is missing (Guilty Gear Strive's
-    version 9 pak: the shader split opened it with no key at all and died at once)"""
+    """(Pak, key source): an encrypted index's AES key is found in one of mains (main NSO paths, or (label, image, lo, hi) tuples as nso_image returns)
+    or in an ExeFS module beside a given main, where Unreal embeds it; it is never printed or written. A pak no module yields the key for fails loudly
+    with the pak diagnostic, the AES provider and every module/stage searched, so the next run shows which assumption broke (Guilty Gear Strive's
+    version 9 pak: run #4 gave main, and no contiguous window of it decrypted the index)"""
     with open(path, 'rb') as f: enc = _footer(f)[0]
     if not enc: return Pak(path), 'index not encrypted'
-    for main in mains:
-        label, img, lo, hi = main if isinstance(main, tuple) else (os.path.basename(main), *nso_image(main))
-        key = find_key(img, lo, hi, path)
-        if key is not None: return Pak(path, key), f'AES key found in {label} (kept in memory, not printed)'
-    raise ValueError(f'{path}: the pak index is encrypted and no window of main ({", ".join(m[0] if isinstance(m, tuple) else os.path.basename(m) for m in mains) or "none given"}) decrypts it; '
-                     'the key is the one Unreal embeds in main, so the extracted ExeFS/main of the same build must be given to the shader split')
+    provider = aes_provider()
+    searched = []
+    for main in _module_paths(mains):
+        if isinstance(main, tuple):
+            label, img, lo, hi = main
+        else:
+            try: label, img, lo, hi = _load_module(main)
+            except Exception as e:
+                if main in mains: raise
+                searched.append(f'{os.path.basename(main)} (skipped: {type(e).__name__})'); continue
+        key, how, counts = find_key_info(img, lo, hi, path)
+        searched.append(f'{label} image {len(img)} bytes, read-only/data {lo:#x}..{hi:#x}, {", ".join(counts)}')
+        if key is not None:
+            return Pak(path, key), f'AES key found in {label} ({how}; kept in memory, not printed)'
+    raise ValueError(f'{path}: the pak index is encrypted and no candidate key decrypts it; {pak_diagnostic(path)}; AES provider {provider} (self-test ok); '
+                     f'searched {"; ".join(searched) or "no module given"}; the key is the one Unreal embeds in the game modules, '
+                     'so the extracted ExeFS of the same build must be given to the shader split')
 
 
 def frozen_index(b, methods):
@@ -311,8 +546,12 @@ def frozen_index(b, methods):
 class Pak:
     def __init__(self, path, key=None):
         self.path, self.key = path, key; self.f = open(path, 'rb')
-        try: enc, ioff, isz, self.methods, self.version, self.frozen, self.footer_hex = _footer(self.f)
+        try: self._open()
         except Exception: self.f.close(); raise
+
+    def _open(self):
+        path, key = self.path, self.key
+        enc, ioff, isz, self.methods, self.version, self.frozen, self.footer_hex, self.key_guid = _footer(self.f)
         if enc and not key: raise ValueError(f'{path}: the index is encrypted and no key was given')
         index = self.read_at(ioff, isz, enc)
         if self.frozen:
@@ -553,7 +792,7 @@ def inline_shaders(path):
     RESONANCE's pak holds configs only (its shaders are in its IoStore container) and Octopath Traveler 0's index is encrypted (reading it takes main's key; it holds the
     archives): neither counts. An encrypted legacy index cannot be named without the key, so it counts as inline, as version 4 always did. Raises UnsupportedPak for an
     Unreal pak this reader does not read, so no caller scans it as a loose file by mistake"""
-    with open(path, 'rb') as f: enc, ioff, isz, _, ver, frozen, _ = _footer(f)
+    with open(path, 'rb') as f: enc, ioff, isz, _, ver, frozen, _, _guid = _footer(f)
     if ver in LEGACY and enc: return True
     if ver in LEGACY:
         pk = Pak(path); names = [n for n, e in pk.files.items() if not e.get('deleted')]; pk.f.close()

@@ -1567,7 +1567,8 @@ def ue_legacy_jobs(files, parts=64, mains=()):
     and the update's *_0_P.pak; version 9, Guilty Gear Strive: pakchunk0-Switch.pak, frozen index or not) and version 11 paks without shader code archives (OCTOPATH TRAVELER II:
     Majesty-Switch.pak, 3.3 GB). The engine mounts them all as one view, and a patch pak (name ending in _P.pak) wins over the others for the same path. Only the newest copy of
     each path is scanned. An Unreal pak this reader does not read is named in a [RED] line and taken out of the loose files, never scanned whole as one loose file (Guilty Gear's
-    version 9 pak was, at 0/10 files for minutes, before version 9 was read). An encrypted index (Guilty Gear's) takes its AES key from mains (each version's ExeFS/main, uepak.open_pak). → ([(pak path, rel, (UE_LEGACY, names, key)), …] in about equal raw sizes, the pak paths taken)"""
+    version 9 pak was, at 0/10 files for minutes, before version 9 was read). An encrypted index (Guilty Gear's) takes its AES key from mains (each version's ExeFS/main and,
+    if main yields none, the ExeFS modules beside it; uepak.open_pak, which also reads the callback's split literals). → ([(pak path, rel, (UE_LEGACY, names, key)), …] in about equal raw sizes, the pak paths taken)"""
     paks, taken = [], set()
     for p, r in files:
         if not p.endswith('.pak'): continue
@@ -1578,10 +1579,10 @@ def ue_legacy_jobs(files, parts=64, mains=()):
         if inl: paks.append((p, r))
     if not paks: return [], taken
     view, keys = {}, {}
-    loaded = [(os.path.basename(m), *uepak.nso_image(m)) for m in mains]   # each version's main once: an encrypted pak index's AES key is embedded in it (uepak.open_pak)
     for p, r in sorted(paks, key=lambda x: (x[1].endswith('_P.pak'), x[1])):   # patch paks last, so they replace; one view per pak folder (one per version given)
-        pk, source = uepak.open_pak(p, loaded); keys[p] = pk.key
-        print(f'{r}: {uepak.pak_diagnostic(p)}, {len(pk.files)} files; {source}', flush=True)
+        print(f'{r}: {uepak.pak_diagnostic(p)}; opening', flush=True)   # before the key search, so a failure log still names the pak's shape
+        pk, source = uepak.open_pak(p, mains); keys[p] = pk.key   # mains are paths: uepak also searches the ExeFS modules beside each main if main yields no key
+        print(f'{r}: {len(pk.files)} files; {source}', flush=True)
         for name in pk.files:
             key = (os.path.dirname(p), os.path.normpath(pk.mount + name))
             if pk.entry(name).get('deleted'): view.pop(key, None)
