@@ -199,6 +199,35 @@ class R:
 LEGACY = (4, 8, 9)   # legacy pak versions read (the per-file index); 11 has the encoded one. 8 and 9 name their compression methods in the footer, 4 flags them
 LEGACY_METHODS = {1: 'Zlib', 2: 'Gzip', 3: 'LZ5', 4: 'Custom'}   # compression flags of a version 4 pak (3: DRAGON QUEST XI S's engine, see the header)
 SUPPORTED = LEGACY + (11,)
+DECODER_METHODS = ('oodle', 'lz5', 'custom')   # the methods only the game's own decoder undoes; every other name is decoded here or refused by name
+
+def method_key(name):
+    """A pak compression method name as dispatch sees it. UE writers preserve the project's own spelling in the footer (Guilty Gear Strive's is lowercase 'zstd', where other
+    games write 'Zstd'), so dispatch is case-insensitive and 'zstandard' is zstd; logs keep the name as written"""
+    k = name.strip().casefold()
+    return 'zstd' if k == 'zstandard' else k
+
+def _zstd_decode(b, k):
+    """One zstd frame decoded to its k raw bytes: compression.zstd (Python 3.14+), its backport before (the workflows install backports.zstd), else the zstandard package"""
+    try:
+        try: from compression import zstd
+        except ImportError: from backports import zstd
+        out = zstd.decompress(b)
+    except ImportError:
+        try: import zstandard
+        except ImportError: raise ValueError('zstd-compressed in the pak and no zstd module is installed (pip install backports.zstd before Python 3.14)') from None
+        out = zstandard.ZstdDecompressor().decompress(b, max_output_size=k)
+    if len(out) != k: raise ValueError(f'zstd block decoded to {len(out)} bytes, the pak entry says {k}')
+    return out
+
+def _builtin_decode(name):
+    """decode(block bytes, raw length) for a method decoded in Python, or None when the method needs the game's own decoder (DECODER_METHODS) or is not read at all"""
+    k = method_key(name)
+    if k == 'zlib': import zlib; return lambda b, n: zlib.decompress(b)
+    if k == 'gzip': import gzip; return lambda b, n: gzip.decompress(b)
+    if k == 'lz4': import lz4.block; return lambda b, n: lz4.block.decompress(b, uncompressed_size=n)
+    if k == 'zstd': return _zstd_decode
+    return None
 
 class UnsupportedPak(ValueError):
     """An Unreal pak (its magic is in the footer) of a version or layout this reader does not read: callers must not fall through to scanning the pak as a loose file"""
@@ -601,17 +630,16 @@ class Pak:
             for _ in range(nblk): s = r.take('<I'); blocks.append((cur, s)); cur += (s + 15) & ~15 if enc else s
         return dict(off=off, raw=raw, size=size, method=self.methods[meth - 1] if meth else '', encrypted=enc, deleted=0, block_size=bsz, blocks=blocks, head=53 + (4 + 16 * nblk if meth else 0))
     def read(self, path, decode=None):
-        """A file's bytes, block by block (each block holds block_size raw bytes, the last one the rest). Zlib and LZ4 blocks are decoded here (OCTOPATH TRAVELER II: Zlib); any other
-        method needs decode(block bytes, raw length) → bytes: the game's own decoder in the Mac host (shader_split.py oodle); Octopath Traveler 0's archives go through the Oodle job instead"""
+        """A file's bytes, block by block (each block holds block_size raw bytes, the last one the rest). Zlib, Gzip, LZ4 and zstd blocks are decoded here, whatever case the
+        footer spells the method in (Guilty Gear Strive: lowercase 'zstd'; a case-sensitive dispatch fed its zstd blocks to the game's decoder, which refused them);
+        Oodle/LZ5/Custom need decode(block bytes, raw length) → bytes: the game's own decoder in the Mac host (shader_split.py oodle). Any other method is refused by name
+        rather than handed to that decoder. Octopath Traveler 0's archives go through the Oodle job instead"""
         e = self.entry(path)
         if not e['method']: return self.read_at(e['off'] + e.get('head', 53), e['size'], e['encrypted'])
-        if e['method'] == 'Zlib': import zlib; decode = lambda b, k: zlib.decompress(b)
-        elif e['method'] == 'Gzip': import gzip; decode = lambda b, k: gzip.decompress(b)
-        elif e['method'] == 'LZ4': import lz4.block; decode = lambda b, k: lz4.block.decompress(b, uncompressed_size=k)
-        elif e['method'] == 'Zstd':
-            try: import zstandard
-            except ImportError: raise ValueError(f'{path} is Zstd-compressed in the pak and the zstandard package is not installed') from None
-            decode = lambda b, k: zstandard.ZstdDecompressor().decompress(b, max_output_size=k)
+        builtin = _builtin_decode(e['method'])
+        if builtin: decode = builtin
+        elif method_key(e['method']) not in DECODER_METHODS:
+            raise ValueError(f'{path} is {e["method"]!r}-compressed in the pak (version {self.version}, methods {self.methods}): that compression method is not read')
         elif not decode: raise ValueError(f'{path} is {e["method"]}-compressed in the pak (version {self.version}, methods {self.methods}): it needs the game\'s own decoder (decode), which no caller gave')
         out, left = [], e['raw']
         for s, n in e['blocks']:
@@ -700,12 +728,11 @@ class Toc:
             if self.encrypted: d = aes_decrypt(self.key, d)[:size]
             meth = self.methods[m - 1] if m else ''
             if not meth: out.append(d[:raw])
-            elif meth == 'Oodle':
-                if not decode: raise ValueError(f'{self.path}: chunk {i} is Oodle-compressed and no decoder was given')
+            elif _builtin_decode(meth): out.append(_builtin_decode(meth)(d, raw))
+            elif method_key(meth) in DECODER_METHODS:
+                if not decode: raise ValueError(f'{self.path}: chunk {i} is {meth}-compressed and no decoder was given')
                 out.append(decode(d, raw))
-            elif meth == 'Zlib': import zlib; out.append(zlib.decompress(d))
-            elif meth == 'LZ4': import lz4.block; out.append(lz4.block.decompress(d, uncompressed_size=raw))
-            else: raise ValueError(f'{self.path}: compression method {meth} is not read')
+            else: raise ValueError(f'{self.path}: compression method {meth!r} is not read')
         s = off - first * self.block_size
         return b''.join(out)[s:s + ln]
 
