@@ -13,6 +13,13 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Check:** measure before sizing (`DM_SVC=1`: the `SetHeapSize` request and the highest `MapPhysicalMemory` address).
 - **Note:** on iOS without the extended-virtual-addressing entitlement a single 6 GB reservation succeeds and 7 GB fails, but Metal and the rest of the process need address space too; 5 GB is the total proven on a phone (D2R).
 
+### A Mac bring-up profile reserves 64.62 GiB on iOS
+
+- **Symptom:** `FATAL reserve guest AS (64.62 GiB, errno 12)` at boot on an iPhone, in `nnosInitialize` / `mem_init_once`, before any game code runs.
+- **Cause:** the profile carried the provisional Unreal layout (`profile_guess.py`: `mem_reserve 0x1028000000`, `mem_alias 0x1000000000`), a 64 GB alias region meant for measuring the game on the Mac, where the engine's 62 GB address region fits unchanged. On iOS that single reservation needs the extended-virtual-addressing entitlement, which a sideloaded unsigned IPA cannot rely on (the increased-memory-limit capability sideloading tools can sign raises the physical-memory limit, not this one).
+- **Fix:** the profile takes Engage's proven 5 GB block (`mem_reserve 0x140000000`, `mem_alias 0x118000000`) and caps the engine region with `game_args -SwitchVirtualAddressSpaceSize=4064`, as DRAGON QUEST XI S ([Unreal's engine address region and its options](#unreals-engine-address-region-and-its-options)); the front, stack and heap regions keep their sizes, so only the alias region shrinks, and the game's oversized regions fit inside it through the StandardAllocator gate and that cap. As a guard for every profile, the host caps an oversized block to 5 GiB on iOS before `mmap` (`dm/host/guest_as.h`, `DM_ALIAS_SIZE` included; `dm/host/tests/t_guest_as.c`), logging a `[RED]` line; the Mac is unchanged.
+- **Found on:** [Guilty Gear Strive](../../dm/games/0100AB401F136000/README.md) (1.08, iPhone 12 Pro Max). Whether its engine allocator also needs the FMallocBinned3 host-allocator cut is open until a boot reaches it.
+
 ## Heap and application pool
 
 ### Provisional Unreal layout leaves no heap
