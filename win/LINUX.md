@@ -55,10 +55,12 @@ It has `clang` and `ld64.lld` but no Darwin compiler runtime. [`ios/compat_rt.c`
 
 ### 4. spirv-cross
 
-The repository's `dm/gfx/tools/spirv_cross_bin/spirv-cross` is a Mac build. Build the same pinned version for Linux:
+The repository's `dm/gfx/tools/spirv_cross_bin/spirv-cross` is a Mac build, and the chain lock hashes its bytes, so a Linux build passes the shader check only as the pinned source commit (`SPIRV_COMMIT` in `dm/gfx/tools/own_compilers.py`) with `--allow-other-spirv-cross`. Build that commit for Linux:
 
 ```sh
-git clone --depth 1 --branch vulkan-sdk-1.4.363.0 https://github.com/KhronosGroup/SPIRV-Cross.git "$TOOLS/spirv-cross-src"
+git clone --filter=blob:none --no-checkout https://github.com/KhronosGroup/SPIRV-Cross.git "$TOOLS/spirv-cross-src"
+git -C "$TOOLS/spirv-cross-src" fetch --depth 1 origin 41c2648c7d1d45b9c97922af2f6ad75e26802c29
+git -C "$TOOLS/spirv-cross-src" checkout --detach FETCH_HEAD
 CMAKE=~/.local/venvs/nxnative/bin/cmake
 $CMAKE -S "$TOOLS/spirv-cross-src" -B "$TOOLS/spirv-cross-build" -DCMAKE_BUILD_TYPE=Release -DSPIRV_CROSS_ENABLE_TESTS=OFF -DSPIRV_CROSS_SKIP_INSTALL=ON
 $CMAKE --build "$TOOLS/spirv-cross-build" --target spirv-cross -j"$(nproc)"

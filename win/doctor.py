@@ -49,11 +49,15 @@ def checks():
         add(f'Metal compiler ({sdkname})', m and ml and rc == 0, (txt.splitlines() or [str(m or 'not found')])[0],
             'Metal Developer Tools for Windows: developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows (Apple ID), or set "metal_tools"')
 
-    for tool, how, req in (('spirv-cross', 'Vulkan SDK for Windows (vulkan.lunarg.com) or github.com/KhronosGroup/SPIRV-Cross releases; or set "spirv_cross_dir"', True),
+    for tool, how, req in (('spirv-cross', 'build the pinned commit (dm/gfx/tools/own_compilers.py SPIRV_COMMIT) from github.com/KhronosGroup/SPIRV-Cross, as the workflows do; or set "spirv_cross_dir"', True),
                            ('zstd', 'github.com/facebook/zstd/releases (zstd-*-win64.zip); or set "zstd_dir"', True),
                            ('glslangValidator', 'Vulkan SDK for Windows; only OpenGL games need it', False)):
         p = tc.tool_on_path(tool)
-        add(tool, p, str(p or 'not found'), how, required=req)
+        detail = str(p or 'not found')
+        if tool == 'spirv-cross' and p:   # which source it was built from: the chain check pins it (own_compilers.py)
+            rc, txt = run([p, '--revision'])
+            detail += ': ' + ' '.join(txt.split()) if txt else ''
+        add(tool, p, detail, how, required=req)
     f = tc.std_font()
     add('standard font (STD_FONT)', f, str(f or ''), 'any TTF with broad Unicode coverage; set STD_FONT or "std_font"')
     return out
