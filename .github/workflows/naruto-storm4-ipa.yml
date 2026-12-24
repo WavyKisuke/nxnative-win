@@ -134,7 +134,7 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
-          python -m pip install lz4 capstone fonttools pillow "backports.zstd; python_version < '3.14'"
+          python -m pip install lz4 capstone fonttools pillow unicorn "backports.zstd; python_version < '3.14'"
 
       - name: Download prepared Naruto Storm 4 game build
         shell: pwsh
