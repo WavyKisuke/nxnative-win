@@ -1562,12 +1562,12 @@ def trinity_shaders(path, rel, packs, out):
                 scan_blob(data, f'/{rel}#{name}#{struct.unpack_from("<Q", d, hs[0] + 8 * k)[0]:016x}', out)
 
 UE_LEGACY = 'UE legacy pak'
-def ue_legacy_jobs(files, parts=64):
+def ue_legacy_jobs(files, parts=64, mains=()):
     """Unreal paks whose shaders are inline in the cooked packages (uepak.inline_shaders): legacy paks (version 4, DRAGON QUEST XI S: pakchunk0-Switch.pak and pakchunk1-Switch.pak, 13.8 GB,
     and the update's *_0_P.pak; version 9, Guilty Gear Strive: pakchunk0-Switch.pak, frozen index or not) and version 11 paks without shader code archives (OCTOPATH TRAVELER II:
     Majesty-Switch.pak, 3.3 GB). The engine mounts them all as one view, and a patch pak (name ending in _P.pak) wins over the others for the same path. Only the newest copy of
     each path is scanned. An Unreal pak this reader does not read is named in a [RED] line and taken out of the loose files, never scanned whole as one loose file (Guilty Gear's
-    version 9 pak was, at 0/10 files for minutes, before version 9 was read). → ([(pak path, rel, (UE_LEGACY, names)), …] in about equal raw sizes, the pak paths taken)"""
+    version 9 pak was, at 0/10 files for minutes, before version 9 was read). An encrypted index (Guilty Gear's) takes its AES key from mains (each version's ExeFS/main, uepak.open_pak). → ([(pak path, rel, (UE_LEGACY, names, key)), …] in about equal raw sizes, the pak paths taken)"""
     paks, taken = [], set()
     for p, r in files:
         if not p.endswith('.pak'): continue
@@ -1577,10 +1577,11 @@ def ue_legacy_jobs(files, parts=64):
         except (OSError, ValueError, struct.error): continue   # shorter than a footer, or no Unreal pak: a loose file like any other
         if inl: paks.append((p, r))
     if not paks: return [], taken
-    view = {}
+    view, keys = {}, {}
+    loaded = [(os.path.basename(m), *uepak.nso_image(m)) for m in mains]   # each version's main once: an encrypted pak index's AES key is embedded in it (uepak.open_pak)
     for p, r in sorted(paks, key=lambda x: (x[1].endswith('_P.pak'), x[1])):   # patch paks last, so they replace; one view per pak folder (one per version given)
-        pk = uepak.Pak(p)
-        print(f'{r}: {uepak.pak_diagnostic(p)}, {len(pk.files)} files', flush=True)
+        pk, source = uepak.open_pak(p, loaded); keys[p] = pk.key
+        print(f'{r}: {uepak.pak_diagnostic(p)}, {len(pk.files)} files; {source}', flush=True)
         for name in pk.files:
             key = (os.path.dirname(p), os.path.normpath(pk.mount + name))
             if pk.entry(name).get('deleted'): view.pop(key, None)
@@ -1589,15 +1590,15 @@ def ue_legacy_jobs(files, parts=64):
     jobs, cur, size, step = [], collections.defaultdict(list), 0, sum(v[3] for v in view.values()) / parts
     for p, r, name, raw in sorted(view.values(), key=lambda x: (x[1], x[2])):
         cur[(p, r)].append(name); size += raw
-        if size >= step: jobs += [(p_, r_, (UE_LEGACY, tuple(ns))) for (p_, r_), ns in cur.items()]; cur, size = collections.defaultdict(list), 0
-    jobs += [(p_, r_, (UE_LEGACY, tuple(ns))) for (p_, r_), ns in cur.items()]
+        if size >= step: jobs += [(p_, r_, (UE_LEGACY, tuple(ns), keys[p_])) for (p_, r_), ns in cur.items()]; cur, size = collections.defaultdict(list), 0
+    jobs += [(p_, r_, (UE_LEGACY, tuple(ns), keys[p_])) for (p_, r_), ns in cur.items()]
     return jobs, taken | {p for p, _ in paks}
 
 _PAKS = {}
-def ue_legacy_shaders(path, rel, names, out):
+def ue_legacy_shaders(path, rel, names, out, key=None):
     """Files of an Unreal pak with inline shaders (ue_legacy_jobs), each decoded block by block (Zlib and LZ4 in uepak.py; others with the game's own decoder, DRAGON QUEST XI S: LZ5) and scanned
     for the shader records the engine keeps inline"""
-    pk = _PAKS.get(path) or _PAKS.setdefault(path, uepak.Pak(path))
+    pk = _PAKS.get(path) or _PAKS.setdefault(path, uepak.Pak(path, key))   # key: the index AES key ue_legacy_jobs found in main, in memory only
     for name in names:
         d = pk.read(name, decode=oodle)
         label = re.sub(r"^(\.\./)+", "", os.path.normpath(pk.mount + name))
@@ -2157,7 +2158,7 @@ def scan_file_in(args):
         zip_shaders(path, rel, args[2][1], found)
         return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and args[2][0] == UE_LEGACY:   # files of a legacy Unreal pak (ue_legacy_jobs)
-        ue_legacy_shaders(path, rel, args[2][1], found)
+        ue_legacy_shaders(path, rel, args[2][1], found, args[2][2] if len(args[2]) > 2 else None)
         return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and head[:4] == PKZL:   # entries of a PlatinumGames PKZ (pkz_jobs)
         pkz_shaders(path, rel, args[2], found)
@@ -2318,7 +2319,7 @@ def main():
     big = [j for p, r in files for j in (linkdata_jobs(p, r) or [])]   # Three Houses' 6.9 GB DATA1.bin: one job per range of entries, not one read of the whole file
     pak_jobs, paks = kpka_jobs(files)   # Monster Hunter Rise's PAKs: the newest copy of each path, in ranges of entries
     tr_jobs, trp = trpfs_jobs(files)   # Pokémon Legends: Z-A's Trinity packs (data.trpfs and its index data.trpfd), decoded by the game's own Oodle in the Mac host
-    ue_jobs, uep = ue_legacy_jobs(files)   # Unreal paks with inline shaders: DRAGON QUEST XI S's legacy ones (the game's own LZ5 in the Mac host), OCTOPATH TRAVELER II's (Zlib)
+    ue_jobs, uep = ue_legacy_jobs(files, mains=main_v)   # Unreal paks with inline shaders: DRAGON QUEST XI S's legacy ones (the game's own LZ5 in the Mac host), OCTOPATH TRAVELER II's (Zlib)
     bd_jobs, bdts = bdt_jobs(files)   # Dark Souls Remastered's dvdbnd archives: the entries of each .bdt by its .bhd5 index, in ranges
     arc_jobs, arcs = smash_arc_jobs(files)   # Super Smash Bros. Ultimate's data.arc: its current files, in ranges
     pz_jobs, pkzs = pkz_jobs(files)   # Bayonetta 3's PKZ archives, Oodle Kraken decoded by the game's own decoder in the Mac host

@@ -48,17 +48,41 @@ PAK_MAGIC, ARCHIVE_VERSION = 0x5A6F12E1, 2
 JOB_MAGIC, OUT_MAGIC = 0x4a4f4d44, 0x524f4d44   # "DMOJ", "DMOR" (hle_oodle.c)
 FREQ = {0: 'vs', 1: 'hs', 2: 'ds', 3: 'ps', 4: 'gs', 5: 'cs'}   # EShaderFrequency (the archive's frequency census: 0 vertex, 3 pixel, 5 compute)
 
-_cc = None
-def aes_decrypt(key, data):
-    """AES-256 ECB decryption through CommonCrypto (every Mac has it; no Python package needed)"""
-    global _cc
-    if _cc is None:
-        _cc = ctypes.CDLL('/usr/lib/libSystem.B.dylib').CCCrypt
-        _cc.restype = ctypes.c_int32
-        _cc.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
-    out = ctypes.create_string_buffer(len(data)); moved = ctypes.c_size_t()
-    if _cc(1, 0, 2, key, len(key), None, data, len(data), out, len(data), ctypes.byref(moved)): raise ValueError('CCCrypt failed')   # decrypt, AES, ECB
-    return out.raw[:moved.value]
+_cc = _evp = None
+def _aes_ecb(key, data, encrypt=False):
+    """AES-256 ECB through CommonCrypto (Mac; the Windows driver shims it onto CNG) or OpenSSL libcrypto (Linux): no Python package needed"""
+    global _cc, _evp
+    if len(data) % 16: raise ValueError('AES ECB data is not a whole number of blocks')
+    if _cc is None and _evp is None:
+        try:
+            _cc = ctypes.CDLL('/usr/lib/libSystem.B.dylib').CCCrypt
+            _cc.restype = ctypes.c_int32
+            _cc.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+        except OSError:
+            for name in ('libcrypto.so.3', 'libcrypto.so', 'libeay32.dll'):
+                try: _evp = ctypes.CDLL(name); break
+                except OSError: pass
+            if _evp is None: raise ValueError('no AES provider: neither CommonCrypto nor OpenSSL libcrypto is loadable')
+            _evp.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+            _evp.EVP_aes_256_ecb.restype = ctypes.c_void_p
+            _evp.EVP_CipherInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+            _evp.EVP_CIPHER_CTX_set_padding.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            _evp.EVP_CipherUpdate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_int]
+            _evp.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+    if _cc is not None:
+        out = ctypes.create_string_buffer(len(data)); moved = ctypes.c_size_t()
+        if _cc(0 if encrypt else 1, 0, 2, key, len(key), None, data, len(data), out, len(data), ctypes.byref(moved)): raise ValueError('CCCrypt failed')   # AES, ECB, no padding
+        return out.raw[:moved.value]
+    ctx = _evp.EVP_CIPHER_CTX_new(); out = ctypes.create_string_buffer(len(data) + 16); n = ctypes.c_int()
+    try:
+        ok = _evp.EVP_CipherInit_ex(ctx, _evp.EVP_aes_256_ecb(), None, key, None, 1 if encrypt else 0)
+        ok = ok and _evp.EVP_CIPHER_CTX_set_padding(ctx, 0)
+        ok = ok and _evp.EVP_CipherUpdate(ctx, out, ctypes.byref(n), data, len(data))
+        if not ok: raise ValueError('OpenSSL EVP AES-256 ECB failed')
+        return out.raw[:n.value]
+    finally: _evp.EVP_CIPHER_CTX_free(ctx)
+
+def aes_decrypt(key, data): return _aes_ecb(key, data)
 
 _M, _K0, _K1, _K2 = (1 << 64) - 1, 0xc3a5c85c97cb3127, 0xb492b66fbe98f273, 0x9ae16a3b2f90404f
 def _rot(v, s): return ((v >> s) | (v << (64 - s))) & _M if s else v
@@ -200,15 +224,32 @@ def pak_diagnostic(path):
     return f'pak version {ver}, index {"encrypted, " if enc else ""}{isz} bytes at {ioff:#x}{", frozen" if frozen else ""}, compression methods {[m for m in methods if m]}'
 
 def find_key(img, lo, hi, pak):
-    """The AES key among main's 32-byte windows (read-only and data segments, 4-aligned, at least 20 distinct bytes): the one that decrypts the index start to a short mount point"""
+    """The AES key among main's 32-byte windows (read-only and data segments, 4-aligned, at least 20 distinct bytes): the one that decrypts the index start to a short mount point
+    (a legacy index's FString), or, for a version 9 frozen index, to its mount-point header (a frozen pointer and a sane Num/Max). The key is only kept in memory, never printed"""
     with open(pak, 'rb') as f:
-        _, ioff, _, _, _ = footer(f); f.seek(ioff); blk = f.read(16)
+        _, ioff, isz, _, ver, frozen, _ = _footer(f); f.seek(ioff); blk = f.read(16)
     for a in range(lo, hi - 32, 4):
         w = img[a:a + 32]
         if len(set(w)) < 20: continue
         d = aes_decrypt(w, blk)
-        if 0 < struct.unpack_from('<i', d)[0] < 512 and d[4:7] == b'../': return w
+        if frozen:
+            packed, num, mx = struct.unpack_from('<qii', d)
+            if packed & 1 and 1 < num < 512 and num <= mx and abs(packed >> 1) < isz: return w
+        elif 0 < struct.unpack_from('<i', d)[0] < 512 and d[4:7] == b'../': return w
     return None
+
+def open_pak(path, mains=()):
+    """(Pak, key source): an encrypted index's AES key is found in one of mains (main NSO paths, or (label, image, lo, hi) tuples as nso_image returns), where Unreal
+    embeds it; it is never printed or written. A pak whose index is encrypted and no main yields the key fails loudly naming what is missing (Guilty Gear Strive's
+    version 9 pak: the shader split opened it with no key at all and died at once)"""
+    with open(path, 'rb') as f: enc = _footer(f)[0]
+    if not enc: return Pak(path), 'index not encrypted'
+    for main in mains:
+        label, img, lo, hi = main if isinstance(main, tuple) else (os.path.basename(main), *nso_image(main))
+        key = find_key(img, lo, hi, path)
+        if key is not None: return Pak(path, key), f'AES key found in {label} (kept in memory, not printed)'
+    raise ValueError(f'{path}: the pak index is encrypted and no window of main ({", ".join(m[0] if isinstance(m, tuple) else os.path.basename(m) for m in mains) or "none given"}) decrypts it; '
+                     'the key is the one Unreal embeds in main, so the extracted ExeFS/main of the same build must be given to the shader split')
 
 
 def frozen_index(b, methods):
