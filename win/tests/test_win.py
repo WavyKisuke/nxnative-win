@@ -128,6 +128,22 @@ class OodleEmu(unittest.TestCase):
                 if 'pip install lz4' in line: self.assertIn('unicorn', line, f'{wf}: {line.strip()}')
         self.assertIn("'unicorn'", (WIN / 'doctor.py').read_text())
 
+    def test_workflows_pin_spirv_cross(self):
+        # The chain lock hashes the shipped Mac spirv-cross binary; a Windows/Linux build passes only as the pinned source
+        # (own_compilers.py SPIRV_COMMIT) with --allow-other-spirv-cross. An unpinned clone/apt package failed Guilty Gear run #7
+        # at the shader-compile cache check after a 60,378-shader split
+        import re
+        pin = re.search(r"SPIRV_COMMIT = '([0-9a-f]{40})'", (REPO / 'dm/gfx/tools/own_compilers.py').read_text())[1]
+        for wf in ('universal-ipa.yml', 'guilty-gear-windows.yml', 'naruto-storm4-ipa.yml', 'build-nxnative-ipa-linux.yml'):
+            text = (REPO / '.github/workflows' / wf).read_text()
+            self.assertIn(pin, text, wf)
+            self.assertIn('--allow-other-spirv-cross', text, wf)
+            self.assertIn('DM_SPIRV_CROSS_COMMIT', text, wf)
+            self.assertNotIn('git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Cross.git', text, wf)
+            for line in text.splitlines():
+                if 'apt-get install' in line or line.strip().endswith('\\'):
+                    self.assertNotIn(' spirv-cross ', ' ' + line + ' ', f'{wf}: {line.strip()}')
+
 
 class HostSources(unittest.TestCase):
     def test_matches_makefile(self):
