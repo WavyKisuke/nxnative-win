@@ -1,0 +1,35 @@
+# Guilty Gear Strive (ARC SYSTEM WORKS), base package v524288, display version 1.08, SDK 14.3.0, NVN, Unreal Engine 4 (project RED, one version 9 pak with the shaders inline in its cooked packages and in Engine/GlobalShaderCache-GLSL_SWITCH.bin), Epic Online Services in an NRO the game loads through nn::ro (nro/EOSSDK-Switch-Shipping.nro; main imports 211 EOS_* symbols from it).
+# Profile based on hidayat077/Polar's survey of the same USA title ID and package version.
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	0100AB401F136000
+program_id	0100AB401F136000
+
+# ---- App ----
+name	Guilty Gear Strive
+ipa	GuiltyGearStrive.ipa
+app_category	public.app-category.games
+pad_layout	full
+
+# ---- Versions ----
+build	v524288	1.08	main=2167621035d65f3ef051134f64a9fec5	subsdk0=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v524288
+shader_versions	v524288
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	RED/Content/Paks/pakchunk0-Switch.pak
+zip_store	.nro:.pak:.ttf:.metallib
+
+# ---- Memory ----
+mem_reserve	0x1028000000
+mem_alias	0x1000000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+# ---- Shader split ----
+# Unreal Engine 4 project RED, Pak v9: 408,330 entries; shaders inline in cooked .uexp packages and Engine/GlobalShaderCache-GLSL_SWITCH.bin.
+shader_groups	GlobalShaderCache=global #Engine/=engine #RED/=game
+shader_note	Guilty Gear Strive shaders (Unreal Engine 4, inline in cooked packages)
