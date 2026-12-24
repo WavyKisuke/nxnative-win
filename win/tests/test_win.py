@@ -35,6 +35,55 @@ class Shim(unittest.TestCase):
                             'print("clone", getattr(ctypes.CDLL(None), "clonefile", None))')
         self.assertIn('which 0 True', r.stdout, r.stderr); self.assertIn('py3 42', r.stdout); self.assertIn('clone None', r.stdout)
 
+    def test_cccrypt_shim_reuses_one_cng_provider(self):
+        # The CNG calls are faked (this VM is Linux): what is checked is the shim's own logic -- one provider for many candidate keys,
+        # ECB mode set once, a key object per call, decrypt direction and the moved count. Real bcrypt.dll stays unproven off Windows.
+        code = (
+            'import ctypes, os\n'
+            'os.environ["NXW_LINUX"] = "1"\n'
+            'calls = []\n'
+            'class Fake:\n'
+            '    def __init__(self):\n'
+            '        def open_provider(h, alg, impl, flags):\n'
+            '            calls.append(("open", alg.value)); h._obj.value = 11; return 0\n'
+            '        def set_property(h, prop, val, size, flags):\n'
+            '            calls.append(("prop", h.value, prop.value, val.value)); return 0\n'
+            '        def gen_key(h, hk, obj, objsize, key, keylen, flags):\n'
+            '            calls.append(("key", h.value, keylen)); hk._obj.value = 22; return 0\n'
+            '        def decrypt(hk, src, srclen, pad, iv, ivlen, out, outlen, res, flags):\n'
+            '            calls.append(("decrypt", hk.value, srclen, outlen)); ctypes.memmove(ctypes.addressof(out), b"X" * srclen, srclen); res._obj.value = srclen; return 0\n'
+            '        def encrypt(*a):\n'
+            '            calls.append(("encrypt",)); return 0\n'
+            '        def destroy(hk):\n'
+            '            calls.append(("destroy", hk.value)); return 0\n'
+            '        def close(h, flags):\n'
+            '            calls.append(("close",)); return 0\n'
+            '        self.BCryptOpenAlgorithmProvider = open_provider\n'
+            '        self.BCryptSetProperty = set_property\n'
+            '        self.BCryptGenerateSymmetricKey = gen_key\n'
+            '        self.BCryptDecrypt = decrypt\n'
+            '        self.BCryptEncrypt = encrypt\n'
+            '        self.BCryptDestroyKey = destroy\n'
+            '        self.BCryptCloseAlgorithmProvider = close\n'
+            'ctypes.WinDLL = lambda name: Fake()\n'
+            'import sitecustomize\n'
+            'cc = ctypes.CDLL("/usr/lib/libSystem.B.dylib").CCCrypt\n'
+            'for _ in range(3):\n'
+            '    out = ctypes.create_string_buffer(16); moved = ctypes.c_size_t()\n'
+            '    status = cc(1, 0, 2, bytes(range(32)), 32, None, bytes(16), 16, out, 16, ctypes.byref(moved))\n'
+            '    assert status == 0 and moved.value == 16 and out.raw == b"X" * 16, (status, moved.value, out.raw)\n'
+            'print(calls)\n'
+        )
+        env = dict(os.environ, PYTHONPATH=str(WIN / 'pyshim'), NXW_LINUX='1')
+        r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.count("('open'"), 1, r.stdout)
+        self.assertIn("('prop', 11, 'ChainingMode', 'ChainingModeECB')", r.stdout)
+        self.assertEqual(r.stdout.count("('key', 11, 32)"), 3, r.stdout)
+        self.assertEqual(r.stdout.count("('decrypt', 22, 16, 16)"), 3, r.stdout)
+        self.assertNotIn('encrypt', r.stdout)
+        self.assertNotIn('close', r.stdout)
+
     @unittest.skipUnless(os.name == 'nt', 'the shim is active on Windows only')
     def test_xlate_and_build_ipa_mapping(self):
         r = self.run_mapped('import sitecustomize, subprocess\n'
