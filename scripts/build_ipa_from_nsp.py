@@ -71,6 +71,8 @@ ALLOW_SHADER_REGRESSIONS = False        # shaders that translated in this game's
                                         #   True packs the app without them
 ALLOW_OTHER_METAL = False               # an NVN game's shaders are built only with the Metal compiler they were tested with (dm/gfx/tools/dmsh_chain.lock: Xcode 27.1); another one stops the build,
                                         #   as its shaders can render wrong pictures (GitHub issue #242). True builds them with this Mac's Metal compiler anyway
+ALLOW_OTHER_SPIRV_CROSS = False         # the lock hashes the shipped Mac spirv-cross binary; a Windows/Linux build of the pinned source (own_compilers.py SPIRV_COMMIT) cannot match it.
+                                        # True lets that pinned-source build through (own_compilers.py still refuses any other source)
 PROVISIONAL = False                     # build from a provisional profile even when dm/games has one for the game (to test the guesses; the profile goes to PROFILE_OUT / <id>_build/profile)
 HEAP_CHECK = True                       # a provisional profile whose game has virtual address memory and sets a heap: boot it on the Mac until its heap request (a few seconds) to size the heap region; with virtual address memory, the address region check too (also for a derived profile)
 HEAP_CHECK_SECS = 30                    # the longest heap check (it stops at the first heap request, or HEAP_CHECK_NNMAIN_SECS into nnMain without one)
@@ -1747,6 +1749,7 @@ def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False):
     # wants both compiles both. The Mac sources and reflection are written either way (c1_full / cb_extent come from them).
     benv = dict(env, XLATE=str(xlate), IOSOUT=str(ios), DMSH_TARGETS='mac' if mac else 'ios')
     if ALLOW_OTHER_METAL: benv['DM_ALLOW_OTHER_METAL'] = '1'
+    if ALLOW_OTHER_SPIRV_CROSS: benv['DM_ALLOW_OTHER_SPIRV_CROSS'] = '1'
     if mac: del benv['IOSOUT']   # dmsh_build.py builds the iOS libraries only with IOSOUT
     run([py, repo / 'dm/gfx/tools/own_compilers.py', sh / 'pkg', sh / 'cache'], log, env=benv)
     PROG.watch(None)
@@ -2074,6 +2077,8 @@ def parse_args(argv):
                     'pack the app without them instead of stopping')
     ap.add_argument('--allow-other-metal', action='store_true', help='an NVN game: build its shaders with this Mac\'s Metal compiler when it is not the one they were tested with '
                     '(dm/gfx/tools/dmsh_chain.lock, Xcode 27.1) instead of stopping; such shaders can render wrong pictures')
+    ap.add_argument('--allow-other-spirv-cross', action='store_true', help='build shaders with a Windows/Linux spirv-cross built from the pinned source commit '
+                    '(dm/gfx/tools/own_compilers.py SPIRV_COMMIT) although its bytes cannot match the shipped Mac binary dm/gfx/tools/dmsh_chain.lock hashes; any other source still stops the build')
     ap.add_argument('--profile-out', help='where the provisional profile goes (default: <NSP folder>/<title ID>_build/profile)')
     ap.add_argument('--provisional', action='store_true', help='build from a provisional profile even when dm/games has one for the game (tests the guesses)')
     ap.add_argument('--existing-build', action='store_true', help='the folder is an already-extracted build (the stage folder holding <title ID>_build, or that folder itself, with '
@@ -2166,6 +2171,7 @@ def main(args=None):
     global ALLOW_DAMAGED; ALLOW_DAMAGED = args.allow_damaged or ALLOW_DAMAGED
     global ALLOW_SHADER_REGRESSIONS; ALLOW_SHADER_REGRESSIONS = args.allow_shader_regressions or ALLOW_SHADER_REGRESSIONS
     global ALLOW_OTHER_METAL; ALLOW_OTHER_METAL = args.allow_other_metal or ALLOW_OTHER_METAL
+    global ALLOW_OTHER_SPIRV_CROSS; ALLOW_OTHER_SPIRV_CROSS = args.allow_other_spirv_cross or ALLOW_OTHER_SPIRV_CROSS
     here = Path(globals().get('__file__') or sys.argv[0]).resolve()
     if sys.version_info < (3, 12): raise BuildError('Direct RomFS image builds require Python 3.12 or newer')
     repo = find_repo(here)
