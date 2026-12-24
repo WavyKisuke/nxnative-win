@@ -1,6 +1,10 @@
 // Horizon kernel system calls (triggered by the SDK runtime once the SDK is loaded). Only what the P1 boot chain needs is implemented: memory layout + heap + query + debug output + timing.
 // Register convention: inputs w1.. / outputs w0=Result, x1=value (GetInfo / SetHeapSize), consistent with the public Horizon ABI.
 #include "dm.h"
+#include "guest_as.h"
+#ifndef TARGET_OS_IPHONE
+#define TARGET_OS_IPHONE 0
+#endif
 #include <sys/mman.h>
 #include <errno.h>
 #include <unistd.h>
@@ -41,7 +45,18 @@ static void mem_init_once(void) {
     // a game reserves unchanged, for measuring its address regions on the Mac (the NSP script's heap check); an iPhone has no room for more than the profile's
     size_t alias = DM_GAME_MEM_ALIAS; const char *as = getenv("DM_ALIAS_SIZE");
     if (as && *as) { alias = (size_t)strtoull(as, NULL, 0); if (alias < 0x10000000 || (alias & (pg - 1))) die("DM_ALIAS_SIZE %s: at least 256 MB, in whole host pages", as); }
-    g_reserve = RESERVE - DM_GAME_MEM_ALIAS + alias;
+    // On iOS an oversized profile (a Mac bring-up layout: Guilty Gear Strive's imported 64 GB alias region reserved
+    // 64.62 GiB and died in mmap, errno 12) is capped to the proven 5 GiB block before it can reach mmap: the front,
+    // stack and a 128 MB heap keep their sizes, the alias region takes what is left (guest_as.h, tests/t_guest_as.c).
+    // The game's own oversized regions then fit inside it through the StandardAllocator gate and its game_args cap,
+    // as in every other virtual-address-memory profile; no restricted entitlement is needed.
+    { uint64_t capped_alias; int capped;
+      uint64_t total = dm_guest_as_size(RESERVE, DM_GAME_MEM_ALIAS, (as && *as) ? alias : 0, DM_GAME_MEM_STACK,
+                                        TARGET_OS_IPHONE, &capped_alias, &capped);
+      if (!total) die("guest address-space profile does not fit the iOS block (front + stack + heap over 5 GiB)");
+      if (capped) LOG("[RED] guest AS capped for iOS: profile reserves %.2f GiB, reserving %.2f GiB with a %.3f GiB alias region (no extended-virtual-addressing entitlement assumed)",
+                      (double)(RESERVE - DM_GAME_MEM_ALIAS + alias) / 1073741824.0, (double)total / 1073741824.0, (double)capped_alias / 1073741824.0);
+      alias = (size_t)capped_alias; g_reserve = (size_t)total; }
     g_as = mmap(NULL, g_reserve, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (g_as == MAP_FAILED) die("reserve guest AS");
     // Fixed partition (all inside the reserved block): alias 2.875 GB, stack 256 MB, heap the remaining 1.625 GB.
