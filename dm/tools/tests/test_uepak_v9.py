@@ -7,6 +7,7 @@ version 9; before this it fell through the shader split as one 15.5 GB loose
 file at 0% and its inline LSLG shaders were never read.
 """
 import base64
+import gzip
 import hashlib
 import os
 from pathlib import Path
@@ -417,6 +418,81 @@ class EncryptedKeyForms(unittest.TestCase):
                      'main image 8192 bytes', 'code literals 0', 'windows 0', 'encoded 0'):
             self.assertIn(want, msg)
         self.assertNotIn(key.hex(), msg)
+
+class MethodDispatchTests(unittest.TestCase):
+    """Compression method dispatch is case-insensitive: Guilty Gear Strive's footer spells it lowercase 'zstd', and a case-sensitive dispatch fed those blocks to the
+    game's Oodle decoder (run #6: 51 files unreadable, zero shaders). Unknown methods are refused by name, never handed to that decoder."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def pak(self, methods, files):
+        """files: [(name, raw bytes, stored bytes, method index)] → an open Pak (version 9, legacy index, the given footer method names)"""
+        out, entries = bytearray(), []
+        for name, raw, stored, meth in files:
+            off = len(out)
+            blocks = [(53 + 4 + 16, 53 + 4 + 16 + len(stored))] if meth else []
+            out += entry_head(off, len(stored), len(raw), meth, blocks, bsz=len(raw) if meth else 0) + stored
+            entries.append((name, off, len(stored), len(raw), meth, blocks, len(raw) if meth else 0))
+        index = fstr('../../../') + struct.pack('<i', len(entries))
+        for name, off, size, raw, meth, blocks, bsz in entries:
+            index += fstr(name) + entry_head(off, size, raw, meth, blocks, bsz=bsz)
+        path = self.root / 'pakchunk0-Switch.pak'
+        path.write_bytes(bytes(out) + index + footer(9, len(out), len(index), methods=(methods + [''] * 5)[:5]))
+        return uepak.Pak(str(path))
+
+    def test_lowercase_zstd_decodes_in_process(self):
+        try:
+            from compression import zstd
+        except ImportError:
+            try:
+                from backports import zstd
+            except ImportError:
+                self.skipTest('no zstd module (pip install backports.zstd before Python 3.14)')
+        raw = lslg_record() * 3
+        for spelling in ('zstd', 'Zstd', 'ZStandard'):
+            pk = self.pak([spelling], [('RED/Content/Mat.uexp', raw, zstd.compress(raw), 1)])
+            calls = []
+            self.assertEqual(pk.read('RED/Content/Mat.uexp', decode=lambda b, k: calls.append(b)), raw, spelling)
+            self.assertEqual(calls, [], spelling)   # the game decoder host is never started for a zstd-only pak
+            self.assertEqual(pk.entry('RED/Content/Mat.uexp')['method'], spelling)   # logged as written
+            pk.f.close()
+
+    def test_mixed_case_builtin_methods(self):
+        import lz4.block
+        raw = bytes(range(256)) * 4
+        pk = self.pak(['ZLIB', 'gZip', 'lz4', 'Oodle', 'Brotli'],
+                      [('a.uexp', raw, zlib.compress(raw), 1),
+                       ('b.uexp', raw, gzip.compress(raw), 2),
+                       ('c.uexp', raw, lz4.block.compress(raw, store_size=False), 3)])
+        for name in ('a.uexp', 'b.uexp', 'c.uexp'):
+            self.assertEqual(pk.read(name), raw, name)
+        pk.f.close()
+
+    def test_unknown_method_refused_by_name(self):
+        raw = b'x' * 100
+        pk = self.pak(['Brotli'], [('a.uexp', raw, raw, 1)])
+        with self.assertRaises(ValueError) as cm:
+            pk.read('a.uexp', decode=lambda b, k: b)   # even with a decoder given: no silent fallthrough
+        self.assertIn("'Brotli'", str(cm.exception))
+        self.assertIn('not read', str(cm.exception))
+        pk.f.close()
+
+    def test_decoder_methods_route_to_the_game_decoder(self):
+        raw = b'y' * 100
+        for spelling in ('Oodle', 'oodle', 'LZ5', 'Custom'):
+            pk = self.pak([spelling], [('a.uexp', raw, raw, 1)])
+            seen = []
+            self.assertEqual(pk.read('a.uexp', decode=lambda b, k: seen.append((b, k)) or b), raw, spelling)
+            self.assertEqual(seen, [(raw, len(raw))], spelling)
+            with self.assertRaises(ValueError) as cm:
+                pk.read('a.uexp')
+            self.assertIn("game's own decoder", str(cm.exception), spelling)
+            pk.f.close()
 
 if __name__ == '__main__':
     unittest.main()
