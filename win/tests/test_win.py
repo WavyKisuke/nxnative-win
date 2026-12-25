@@ -89,7 +89,7 @@ class Shim(unittest.TestCase):
             '    assert status == 0 and moved.value == 16 and out.raw == b"X" * 16, (status, moved.value, out.raw)\n'
             'print(calls)\n'
         )
-        env = dict(os.environ, PYTHONPATH=str(WIN / 'pyshim'), NXW_LINUX='1')
+        env = dict(os.environ, PYTHONPATH=str(WIN / 'pyshim'), NXW_LINUX='1', NXW_CCCRYPT_SHIM='1')
         r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.count("('open'"), 1, r.stdout)
@@ -98,6 +98,24 @@ class Shim(unittest.TestCase):
         self.assertEqual(r.stdout.count("('decrypt', 22, 16, 16)"), 3, r.stdout)
         self.assertNotIn('encrypt', r.stdout)
         self.assertNotIn('close', r.stdout)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'the Linux shim shape')
+    def test_linux_shim_does_not_fake_libsystem(self):
+        # Run #11: NXW_LINUX loads this shim for the subprocess mappings, but its Windows CNG CCCrypt fake
+        # answered uepak.py's libSystem.B.dylib probe and died on ctypes.WinDLL. On Linux the fake stays off
+        # (NXW_CCCRYPT_SHIM=1 forces it for the CNG test above), so the probe fails as absent and uepak
+        # falls through to OpenSSL libcrypto.
+        code = ('import ctypes\n'
+                'try:\n'
+                '    ctypes.CDLL("/usr/lib/libSystem.B.dylib")\n'
+                '    print("faked")\n'
+                'except OSError:\n'
+                '    print("absent")\n')
+        env = dict(os.environ, PYTHONPATH=str(WIN / 'pyshim'), NXW_LINUX='1')
+        env.pop('NXW_CCCRYPT_SHIM', None)
+        r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), 'absent')
 
     @unittest.skipUnless(os.name == 'nt', 'the shim is active on Windows only')
     def test_xlate_and_build_ipa_mapping(self):
