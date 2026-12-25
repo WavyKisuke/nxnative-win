@@ -17,11 +17,11 @@ SHIM = WIN / 'pyshim'
 
 
 def shader_workers(cpus=None, windows=None):
-    """dmsh_build.py's J: each shader compile is mostly metal.exe starting up, so oversubscribe the cores.
-    Linux pays a Wine launch per tool on top, so three workers per core (12 on a 4-core runner) against Windows' two."""
+    """dmsh_build.py's J: each shader compile is mostly metal.exe/metallib.exe starting up, so oversubscribe
+    the cores threefold on both routes (12 workers on a 4-core runner; Linux pays a Wine launch per tool on top)."""
     cpus = cpus or os.cpu_count() or 4
     windows = (os.name == 'nt') if windows is None else windows
-    return max(8, 2 * cpus) if windows else max(12, 3 * cpus)
+    return max(12, 3 * cpus)
 
 
 def main():
