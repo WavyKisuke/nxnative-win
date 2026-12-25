@@ -101,10 +101,15 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
             return 0
     class _LibSystem:
         CCCrypt = _CCCrypt()
+    # The CCCrypt/CNG fake and the empty process library are Windows-only: on Linux (NXW_LINUX) this shim is
+    # loaded for the subprocess mappings alone, and answering libSystem.B.dylib there hijacked uepak.py's AES
+    # provider probe away from OpenSSL libcrypto into _CCCrypt, which died on ctypes.WinDLL (absent on Linux;
+    # Guilty Gear universal run #11). NXW_CCCRYPT_SHIM=1 forces it on, for the shim's own test on a Linux VM.
+    _CCCRYPT_SHIM = os.name == 'nt' or os.environ.get('NXW_CCCRYPT_SHIM') == '1'
     _CDLL = ctypes.CDLL
     def _cdll(name, *a, **k):
-        if name is None: return _NoLib()
-        if isinstance(name, str) and name.endswith('libSystem.B.dylib'): return _LibSystem()
+        if _CCCRYPT_SHIM and name is None: return _NoLib()
+        if _CCCRYPT_SHIM and isinstance(name, str) and name.endswith('libSystem.B.dylib'): return _LibSystem()
         return _CDLL(name, *a, **k)
     ctypes.CDLL = _cdll
 
