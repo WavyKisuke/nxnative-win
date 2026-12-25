@@ -567,6 +567,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 - hundreds of geometry raster passes in combat, despite support for batching consecutive geometry draws. → [Geometry runs across occlusion query boundaries](../reference/shaders.md#geometry-runs-across-occlusion-query-boundaries)
 - geometry preparation dominates rendering CPU even after geometry passes have been batched; primitive assembly and capture-index deduplication repeat for unchanged meshes. → [Prepared geometry indices reused after byte comparison](../reference/shaders.md#prepared-geometry-indices-reused-after-byte-comparison)
 - geometry vertex-capture passes consume substantial GPU time before geometry compute or depth rasterization. → [Geometry capture initializes only missing words](../reference/shaders.md#geometry-capture-initializes-only-missing-words)
+- a first shader compile is hours on one runner (Guilty Gear Strive: 60,378 shaders, ~2h36 on Windows, ~4h under Wine on Linux), while the shader cache only helps later runs. → [Shader compile sharding across CI runners](../reference/shaders.md#shader-compile-sharding-across-ci-runners)
 
 ## Game state
 
