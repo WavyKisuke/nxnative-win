@@ -138,11 +138,54 @@ class ShaderShard(unittest.TestCase):
         pairs = {f'{i:016x}': {f'{i + 1:016x}'} for i in range(0, 400, 2)}   # vertex -> pixel
         shards = [set(nsp.shard_subset(keys, pairs, (i, 4))) for i in range(4)]
         self.assertEqual(set().union(*shards), keys)
-        self.assertEqual(sum(len(x) for x in shards), len(keys))   # disjoint
+        self.assertEqual(sum(len(x) for x in shards), len(keys))   # small components stay whole: disjoint, no duplication
         for v, ps in pairs.items():
-            home = next(i for i, x in enumerate(shards) if v in x)
-            self.assertTrue(ps <= shards[home], 'paired pixel shader split from its vertex shader')
-        for x in shards: self.assertTrue(700 < len(x) < 1300, len(x))   # hash-balanced, not contiguous blocks
+            for x in shards:
+                if v in x: self.assertTrue(ps <= x, 'paired pixel shader missing from its vertex shader\'s shard')
+        for x in shards: self.assertTrue(900 < len(x) < 1100, len(x))   # balanced, not contiguous blocks
+
+    def test_giant_cover_component_balanced(self):
+        # Guilty Gear run #14 shape: a single-stage game pairs every vertex shader with a few cover pixel
+        # shaders, chaining 31,982 of 60,378 shaders into one component; whole-component partitioning gave
+        # 9,462/9,461/31,982/9,473. Splitting it must balance ~15k each, duplicating only the cover pixels
+        cover = {f'{i:016x}' for i in range(5)}
+        giant_vs = [f'{i:016x}' for i in range(5, 5 + 31977)]
+        rest = [f'{i:016x}' for i in range(100000, 100000 + 28396)]
+        keys = cover | set(giant_vs) | set(rest)
+        pairs = {v: set(cover) for v in giant_vs}
+        pairs.update({rest[i]: {rest[i + 1]} for i in range(0, 20000, 2)})   # ordinary small pair components
+        shards = [set(nsp.shard_subset(keys, pairs, (i, 4))) for i in range(4)]
+        self.assertEqual(set().union(*shards), keys)
+        for x in shards: self.assertTrue(14000 < len(x) < 16500, len(x))
+        self.assertLessEqual(sum(len(x) for x in shards), len(keys) + len(cover) * 3)   # only cover duplicates
+        for x in shards:   # every shard holding giant vertex shaders also holds the cover (vs_pad)
+            if x & set(giant_vs): self.assertTrue(cover <= x)
+
+    def test_split_component_duplicates_paired_pixels(self):
+        # a large component whose vertex shaders each have their own pixel shader, chained by one shared
+        # pixel shader: splitting it duplicates each paired pixel into its vertex shader's shard
+        m = 3000
+        vs = [f'{i:016x}' for i in range(m)]
+        ps = [f'{100000 + i:016x}' for i in range(m)]
+        shared = f'{200000:016x}'
+        keys = set(vs) | set(ps) | {shared}
+        pairs = {v: {p, shared} for v, p in zip(vs, ps)}
+        shards = [set(nsp.shard_subset(keys, pairs, (i, 4))) for i in range(4)]
+        self.assertEqual(set().union(*shards), keys)
+        for v, paired in pairs.items():
+            for x in shards:
+                if v in x: self.assertTrue(paired <= x, 'paired pixel shader missing from its vertex shader\'s shard')
+        sizes = [len(x) for x in shards]
+        self.assertLess(max(sizes), min(sizes) * 1.3, sizes)   # balanced despite the duplication
+
+    def test_deterministic_and_edge_cases(self):
+        keys = [f'{i:016x}' for i in range(500)]
+        pairs = {keys[i]: {keys[i + 1]} for i in range(0, 100, 2)}
+        for i in range(4):
+            self.assertEqual(nsp.shard_subset(keys, pairs, (i, 4)),
+                             nsp.shard_subset(list(reversed(keys)), pairs, (i, 4)))
+        self.assertEqual(nsp.shard_subset(keys, pairs, (0, 1)), sorted(keys))
+        self.assertEqual(nsp.shard_subset(keys[:2], {}, (3, 4)), [])   # more shards than shaders: empty shard
 
 
 if __name__ == '__main__':
