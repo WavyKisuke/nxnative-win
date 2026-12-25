@@ -1,5 +1,5 @@
 // iOS App entry: set the environment (game files, saves, shader libraries), write the host log to Documents/log.txt, create the window (front_ios.m), then run the host's dm_main on a big-stack thread.
-// The game files (RomFS) ship inside the App at <App>/romfs; Documents/romfs.img (one image, scripts/push_romfs.sh) or a Documents/romfs folder is also accepted (lets you swap them without reinstalling).
+// The game files (RomFS) ship inside the App at <App>/romfs; a RomFS image in Documents (romfs.img, or the artifact's <Game>-RomFS.img under any .img name, also one folder deep) or a Documents/romfs folder is also accepted (lets you swap them without reinstalling).
 // A split build (win/build_app.py, NXW_SPLIT_DATA) ships no game files: its "<Game>-data" folder (romfs/, msl/, aoc/) goes into Documents, whole or its contents.
 #import <UIKit/UIKit.h>
 #include <pthread.h>
@@ -41,14 +41,31 @@ static NSString *g_data_root;
 static int romfs_identity_accepts(NSString *img) {
     romfs_id want, got;
     int rc = romfs_id_check([NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs.id"].fileSystemRepresentation, img.fileSystemRepresentation, &want, &got);
-    if (rc != ROMFS_ID_OK && rc != ROMFS_ID_NONE) fprintf(stderr, "[RED] boot: Documents/romfs.img is not the image this build needs (verdict %d); not used\n", rc);
+    if (rc != ROMFS_ID_OK && rc != ROMFS_ID_NONE) fprintf(stderr, "[RED] boot: %s is not the image this build needs (verdict %d); not used\n", img.fileSystemRepresentation, rc);
     return rc == ROMFS_ID_OK || rc == ROMFS_ID_NONE;
+}
+// A complete image this build accepts, under any .img name: the universal workflow ships "<Game>-RomFS.img" beside the IPA, and copying it into
+// Documents as-is (or into a folder there) must work without a rename to romfs.img first. romfs.img wins, then names in sorted order
+static NSString *romfs_image_in(NSString *dir) {
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (NSString *n in [[NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(compare:)])
+        if ([n.pathExtension.lowercaseString isEqualToString:@"img"] && ![n hasPrefix:@"."]) [names addObject:n];
+    [names removeObject:@"romfs.img"]; [names insertObject:@"romfs.img" atIndex:0];
+    for (NSString *n in names) {
+        NSString *p = [dir stringByAppendingPathComponent:n];
+        if (romfs_image_complete(p) && romfs_identity_accepts(p)) return p;
+    }
+    return nil;
 }
 static NSString *romfs_locate(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
-    NSString *img = [doc stringByAppendingPathComponent:@"romfs.img"];
-    if (romfs_image_complete(img) && romfs_identity_accepts(img)) {
+    NSString *img = romfs_image_in(doc);
+    if (!img) for (NSString *n in [[fm contentsOfDirectoryAtPath:doc error:nil] sortedArrayUsingSelector:@selector(compare:)]) {
+        BOOL isdir = NO; NSString *p = [doc stringByAppendingPathComponent:n];
+        if (![n hasPrefix:@"."] && [fm fileExistsAtPath:p isDirectory:&isdir] && isdir && (img = romfs_image_in(p))) break;
+    }
+    if (img) {
         // A folder copy from before images is now dead weight of up to many GB (often cut off partway). Deleting its 300,000 files here took longer than iOS allows an app to start
         // (Tears of the Kingdom: killed on a black screen), so it is moved aside at once and deleted in the background, leftovers of an interrupted delete included
         NSString *old = [doc stringByAppendingPathComponent:@"romfs"], *tmp = NSTemporaryDirectory();
@@ -93,8 +110,12 @@ static char g_boot_message[640];
 const char *front_ios_boot_message(void) { return g_boot_message[0] ? g_boot_message : NULL; }
 static void romfs_identity_report(NSString *doc) {
     romfs_id want, got;
+    NSString *img = [doc stringByAppendingPathComponent:@"romfs.img"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:img])
+        for (NSString *n in [[NSFileManager.defaultManager contentsOfDirectoryAtPath:doc error:nil] sortedArrayUsingSelector:@selector(compare:)])
+            if ([n.pathExtension.lowercaseString isEqualToString:@"img"]) { img = [doc stringByAppendingPathComponent:n]; break; }
     int rc = romfs_id_check([NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs.id"].fileSystemRepresentation,
-                            [doc stringByAppendingPathComponent:@"romfs.img"].fileSystemRepresentation, &want, &got);
+                            img.fileSystemRepresentation, &want, &got);
     if (rc == ROMFS_ID_OK || rc == ROMFS_ID_NONE) return;
     romfs_id_message(rc, &want, &got, NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "<bundle ID>", g_boot_message, sizeof g_boot_message);
     fprintf(stderr, "[RED] boot: %s\n", g_boot_message);
@@ -150,7 +171,7 @@ static int boot_env(void) {
     if (!getenv("DM_LANG") && [lang isKindOfClass:NSString.class] && lang.length) setenv("DM_LANG", lang.UTF8String, 0);
     fprintf(stderr, "boot: game language %s\n", getenv("DM_LANG") ?: "en-US");
     NSString *romfs = romfs_locate();
-    if (!romfs) { romfs_identity_report(doc); fprintf(stderr, "boot: game files not found (Documents/romfs.img, Documents/romfs, Documents/<folder>/romfs or <App>/romfs)\n"); return 0; }
+    if (!romfs) { romfs_identity_report(doc); fprintf(stderr, "boot: game files not found (Documents/*.img, Documents/<folder>/*.img, Documents/romfs, Documents/<folder>/romfs or <App>/romfs)\n"); return 0; }
     fprintf(stderr, "boot: game files %s\n", romfs.fileSystemRepresentation);
     for (NSString *d in @[romfs, data_dir(@"msl"), data_dir(@"aoc")])   // a split build's game files in Documents stay out of device backups too
         if ([d hasPrefix:doc] && [fm fileExistsAtPath:d]) [[NSURL fileURLWithPath:d isDirectory:YES] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
