@@ -1661,7 +1661,7 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
 
 def parse_shader_shard(spec):
     """--shader-shard i/n → (i, n), 0-based: this build compiles only shard i of n (matrix CI: n runners compile
-    disjoint subsets in parallel, a final build merges their shader/cache + shader/ios and packs). None for no spec"""
+    balanced subsets in parallel, a final build merges their shader/cache + shader/ios and packs). None for no spec"""
     if not spec: return None
     m = re.fullmatch(r'(\d+)/(\d+)', spec)
     if not m or not 0 <= int(m.group(1)) < int(m.group(2)) <= 16:
@@ -1679,10 +1679,21 @@ def shader_map_keys(g):
 
 
 def shard_subset(keys, pairs, shard):
-    """Shard i of n of keys, partitioned by hash. A vertex shader and the pixel shaders it pairs with
-    (shader_pairs.tsv / pso_pairs.tsv) stay in one shard: dmsh_build.py's vs_pad reads the paired pixel
-    shaders' MSL when it finishes the vertex shader, so splitting a pair would silently drop the padding"""
+    """Shard i of n of keys, balanced by count. Every key has one primary shard; a shard's want list is its
+    primary keys plus the pixel shaders paired with its vertex shaders (shader_pairs.tsv / pso_pairs.tsv),
+    duplicated from their primary shard when needed: dmsh_build.py's vs_pad reads the paired pixel shaders'
+    MSL (<pixel>_b.metal, written or cache-restored in the non-paired phase before paired vertex shaders
+    finish) when it finishes a vertex shader, so a vertex shader without its pairs in the want list would
+    silently lose the padding. Duplicates compile byte-identically (the Metal compiler is deterministic,
+    dmsh_mtlcache.py), so the final merge folds them. Small pair components stay whole in one shard (no
+    duplication); a component over half a shard's share is split key by key instead of landing whole in one
+    shard — single-stage games pair every vertex shader with a few cover pixel shaders (shader_split.py
+    separable_pairs), chaining tens of thousands of shaders into one component (Guilty Gear run #14:
+    9,462/9,461/31,982/9,473), while splitting it duplicates only the few cover pixels. Deterministic:
+    every shard computes the same partition from the same tables"""
     i, n = shard
+    keys = set(keys)
+    if n == 1: return sorted(keys)
     parent = {k: k for k in keys}
     def find(k):
         while parent[k] != k: parent[k] = parent[parent[k]]; k = parent[k]
@@ -1690,10 +1701,23 @@ def shard_subset(keys, pairs, shard):
     for v, ps in pairs.items():
         for p in ps:
             if v in parent and p in parent: parent[find(v)] = find(p)
-    # hash the component's smallest key, so every shard computes the same partition from the same tables
-    root = {}
-    for k in keys: root[find(k)] = min(root.get(find(k), k), k)
-    return sorted(k for k in keys if int(hashlib.sha256(root[find(k)].encode()).hexdigest()[:8], 16) % n == i)
+    comps = {}
+    for k in keys: comps.setdefault(find(k), []).append(k)
+    target = -(-len(keys) // n)   # one shard's share of the primary keys
+    loads, primary = [0] * n, [set() for _ in range(n)]
+    def least(): return min(range(n), key=lambda s: (loads[s], s))
+    # large components first, split by key hash over the least-loaded shards (mixing their stages evenly);
+    # then whole components largest-first onto the least-loaded shard (LPT), which keeps pair components
+    # intact and fills the gaps the split components left
+    for comp in sorted(comps.values(), key=lambda c: (-len(c), min(c))):
+        if len(comp) > max(1, target // 2):
+            for k in sorted(comp, key=lambda k: (hashlib.sha256(k.encode()).hexdigest(), k)):
+                s = least(); primary[s].add(k); loads[s] += 1
+        else:
+            s = least(); primary[s].update(comp); loads[s] += len(comp)
+    want = set(primary[i])
+    for v in primary[i]: want |= {p for p in pairs.get(v, ()) if p in keys}
+    return sorted(want)
 
 
 def _dir_time(d):   # when a folder appeared: st_birthtime on macOS/Windows, st_mtime on Linux (no st_birthtime there)
@@ -1782,6 +1806,8 @@ def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False, sh
                     if ln.strip() and not ln.startswith('#'):
                         v, ps = ln.split()[:2]; pairs.setdefault(v, set()).add(ps)
         subset = shard_subset(shader_map_keys(g), pairs, shard)
+        if not subset:   # an empty want list means a full build to dmsh_build.py, the opposite of a shard
+            raise BuildError(f'shader shard {shard[0]}/{shard[1]} is empty: fewer shaders than shards, use fewer shards')
         say(f'shader shard {shard[0]}/{shard[1]}: {len(subset):,} shaders')
     if pkg_key and not shard:
         PROG.set(step='checking the inputs')
