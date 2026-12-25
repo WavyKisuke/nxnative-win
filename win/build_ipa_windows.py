@@ -16,6 +16,14 @@ REPO = WIN.parent
 SHIM = WIN / 'pyshim'
 
 
+def shader_workers(cpus=None, windows=None):
+    """dmsh_build.py's J: each shader compile is mostly metal.exe starting up, so oversubscribe the cores.
+    Linux pays a Wine launch per tool on top, so three workers per core (12 on a 4-core runner) against Windows' two."""
+    cpus = cpus or os.cpu_count() or 4
+    windows = (os.name == 'nt') if windows is None else windows
+    return max(8, 2 * cpus) if windows else max(12, 3 * cpus)
+
+
 def main():
     if sys.platform == 'darwin': sys.exit('win/build_ipa_windows.py is the Windows and Linux driver: on a Mac run scripts/build_ipa_from_nsp.py')
     if os.name != 'nt': os.environ['NXW_LINUX'] = '1'   # Linux: the shim's mappings with native tools, and the Metal Developer Tools for Windows under Wine (win/toolchain.py cmd)
@@ -40,7 +48,7 @@ def main():
     # every Python the pipeline starts loads the shim; this one too
     os.environ['PYTHONPATH'] = os.pathsep.join([str(SHIM)] + [p for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p])
     os.environ.setdefault('PYTHONUTF8', '1')   # the pipeline reads and writes UTF-8 text without naming the encoding
-    os.environ.setdefault('J', str(max(8, 2 * (os.cpu_count() or 4))))   # dmsh_build.py's workers (upstream 8): on Windows each shader compile is mostly metal.exe starting up, so twice the cores keep the CPU busy
+    os.environ.setdefault('J', str(shader_workers()))   # dmsh_build.py's workers (upstream 8)
     # Windows builds get their own bundle IDs (org.nxnativewindows.<title ID>), so they install beside a Mac-built IPA of the same game; --bundle-id still names any ID
     if not any(a == '--bundle-id' or a.startswith('--bundle-id=') for a in sys.argv):
         sys.path.insert(0, str(WIN)); import toolchain as _tc

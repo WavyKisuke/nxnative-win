@@ -34,12 +34,14 @@ def setting(key, default=None):
 
 if not WINDOWS:
     os.environ.setdefault('WINEDEBUG', '-all')   # Wine's own fixme / err lines would fill the shader build's logs
+    os.environ.setdefault('WINEFSYNC', '1')      # futex-based sync where the kernel/Wine build supports it; ignored where it does not. A shader build starts metal.exe/metallib.exe twice per shader, so per-process sync cost is the tax
+    os.environ.setdefault('WINEDLLOVERRIDES', 'mscoree,mshtml=')   # no Mono/Gecko install prompts or first-run work in a compiler prefix
     if setting('wineprefix'): os.environ.setdefault('WINEPREFIX', os.path.expanduser(setting('wineprefix')))   # a prefix of its own keeps the Metal compiler's module cache apart
 
 
 def wine():
     """The wine command that runs the Windows Metal tools off Windows: NXW_WINE / "wine" in win/toolchain.json, else wine on PATH"""
-    return setting('wine') or shutil.which('wine')
+    return setting('wine') or shutil.which('wine64') or shutil.which('wine')   # the Metal tools are 64-bit: wine64 skips the 32-bit loader check on every one of the thousands of launches
 
 
 def cmd(tool):
