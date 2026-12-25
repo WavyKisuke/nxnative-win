@@ -69,6 +69,28 @@ class Finder(unittest.TestCase):
         self.assertFalse(why.startswith('[RED]'), why)
 
 
+class CutBytes(unittest.TestCase):
+    def test_run27_call_bytes_are_image_order(self):
+        # Run #27: constructor 0x1d22bc4, call 0x1d2e3b4, slot 19. The bl
+        # word is 0x97ffd204; in the image it is bytes 04 d2 ff 97. The cut
+        # original must be that byte order or patch_nso asserts
+        # "cut original bytes mismatch 0x1d2e3b4: 04d2ff97".
+        call, ctor = 0x1D2E3B4, 0x1D22BC4
+        img = bytearray(call + 4)
+        word = 0x94000000 | (((ctor - call) // 4) & 0x3FFFFFF)
+        self.assertEqual(word, 0x97FFD204)
+        struct.pack_into('<I', img, call, word)
+        self.assertEqual(bytes(img[call:call + 4]).hex(), '04d2ff97')
+        off, ob, nb = ue_malloc.cut(img, call)
+        self.assertEqual((off, ob, nb), (call, '04d2ff97', '1f2003d5'))
+        # patch_nso's cut application, verbatim logic:
+        ob_b, nb_b = bytes.fromhex(ob), bytes.fromhex(nb)
+        self.assertEqual(len(ob_b), len(nb_b))
+        self.assertEqual(bytes(img[off:off + len(ob_b)]), ob_b)
+        img[off:off + len(nb_b)] = nb_b
+        self.assertEqual(struct.unpack_from('<I', img, off)[0], ue_malloc.NOP)
+
+
 class GuiltyGearWiring(unittest.TestCase):
     def test_profile_opts_in_and_only_guilty_gear(self):
         gg = (REPO / 'dm/games/0100AB401F136000/game.tsv').read_text()
@@ -80,6 +102,7 @@ class GuiltyGearWiring(unittest.TestCase):
     def test_rewriter_and_host_wiring(self):
         patch = (REPO / 'dm/tools/patch_nso.py').read_text()
         self.assertIn('ue_malloc.find', patch)
+        self.assertIn('ue_malloc.cut(IMG, _off)', patch)  # byte-order original, run #27
         self.assertIn('UE_MALLOC_VT', patch)
         self.assertIn('21 | 1 << 8', patch)  # gate on cut call, object in x0
         self.assertIn('ue_malloc_cut is on for this profile but', patch)  # CI fails loudly
