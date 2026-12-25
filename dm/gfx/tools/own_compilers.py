@@ -6,7 +6,9 @@
 # A missing tool or another translator always fails (a missing iOS compiler only when the build compiles for iOS). SPIRV-Cross's lock fingerprint is a hash of the shipped Mac binary's bytes,
 # which no Windows/Linux build of any source can reproduce, so another SPIRV-Cross fails unless DM_ALLOW_OTHER_SPIRV_CROSS=1 (the NSP script's --allow-other-spirv-cross) AND the binary is the
 # pinned upstream commit below, proven by its --revision or by DM_SPIRV_CROSS_COMMIT (the workflows set it only after verifying the cloned HEAD): the source is pinned, the bytes are the platform's. On the maintainer's Mac dmsh_build.py keeps the strict check. This wrapper is not part of the chain version.
-# Usage: own_compilers.py <dmsh_build.py arguments>   (the environment as for dmsh_build.py)
+# Usage: own_compilers.py <dmsh_build.py arguments> [--want-file <file>]   (the environment as for dmsh_build.py;
+#        --want-file appends the file's keys, one per line, as dmsh_build.py want arguments: a shader shard's
+#        subset is ~15k keys, over Windows' command-line limit on argv, but this wrapper expands it in-process)
 #        own_compilers.py --check-metal              only the Metal compiler check: exit 1 with the message when it would stop the build (the NSP script runs it before its shader steps)
 import os, re, sys, runpy, subprocess
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); import dmsh_chain
@@ -70,11 +72,19 @@ def check_tools():
                   '; '.join(f'{k} {now} (tested: {want})' for k, want, now in own) + (f' ({ALLOW}=1)' if metal else ''), flush=True)
     return []
 
+def expand_want(argv):
+    """argv with a trailing --want-file <file> replaced by the file's keys (one per line, blanks and # comments skipped)"""
+    if len(argv) >= 2 and argv[-2] == '--want-file':
+        with open(argv[-1], encoding='utf-8') as f: keys = [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith('#')]
+        return argv[:-2] + keys
+    return argv
+
+
 if __name__ == '__main__':
     if sys.argv[1:] == ['--check-metal']:
         msg = check_metal()
         if msg: print(msg)
         sys.exit(1 if msg else 0)
     dmsh_chain.check_tools = check_tools   # dmsh_build.py imports the same module object and calls it through the module
-    sys.argv = [os.path.join(HERE, 'dmsh_build.py'), *sys.argv[1:]]
+    sys.argv = [os.path.join(HERE, 'dmsh_build.py'), *expand_want(sys.argv[1:])]
     runpy.run_path(sys.argv[0], run_name='__main__')
