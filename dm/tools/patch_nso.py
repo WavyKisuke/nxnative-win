@@ -119,6 +119,35 @@ if BUILD_ID not in PATCHES['CUTS']:
             for bid, disp, n in known: f.write(f'registered\t{bid}\t{disp}\t{n}\n')
             for kind, got in (('patch', outcomes), ('sdk', sdk_outcomes)):
                 for name, offs, why in got: f.write(f'{kind}\t{name}\t{",".join(f"{o:#x}" for o in offs) if offs else "-"}\t{why}\n')
+# ---- FMallocBinned3 host-allocator cut (opt-in per profile: game.tsv `ue_malloc_cut 1`, Guilty Gear Strive) ----
+# dm/tools/ue_malloc.py finds the allocator constructor by the engine's own name/getter/vtable chain (no fixed
+# addresses, so no build ID row); each constructor call becomes a cut to nop here, an OBS_UE_MALLOC gate on the
+# cut call below (x0 = the object), and UE_MALLOC_VT / UE_MALLOC_SLOT in fixups.tsv for hle_uemalloc.c.
+# A profile that opts in fails the rewrite when the chain does not hold, instead of shipping an IPA whose
+# allocator reserves ~37 GB in a phone-sized region and black-screens.
+UE_MALLOC = None   # (call sites, vtable, getter slot)
+def _ue_malloc_opted_in():
+    profile = os.path.basename(os.environ.get('DM_GAME', '').rstrip('/'))
+    if not profile or NAME != 'main': return False
+    roots = [os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games')] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
+    for root in roots:
+        try:
+            with open(os.path.join(root, profile, 'game.tsv'), encoding='utf-8') as f:
+                return any(c[0] == 'ue_malloc_cut' and len(c) > 1 and c[1] == '1'
+                           for c in (line.rstrip('\n').split('\t') for line in f) if c)
+        except OSError:
+            continue
+    return False
+if _ue_malloc_opted_in():
+    import ue_malloc
+    _calls, _vt, _slot, _why = ue_malloc.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)
+    print(f'{NAME}: ue_malloc_cut: {_why}')
+    if not _calls:
+        sys.exit(f'[RED] {NAME}: ue_malloc_cut is on for this profile but the FMallocBinned3 chain did not hold: {_why}')
+    UE_MALLOC = (_calls, _vt, _slot)
+    for _off in _calls:
+        cuts.append((_off, f'{struct.unpack_from("<I", IMG, _off)[0]:08x}', '1f2003d5',
+                     'FMallocBinned3 constructor call -> nop (ue_malloc.py); host allocator vtable installed at OBS_UE_MALLOC gate on this call (hle_uemalloc.c)'))
 for off, ob, nb, why in cuts:
     ob, nb = bytes.fromhex(ob), bytes.fromhex(nb)
     assert len(ob) == len(nb) and IMG[off:off + len(ob)] == ob, f'cut original bytes mismatch {off:#x}: {bytes(IMG[off:off + len(ob)]).hex()}'
@@ -1092,6 +1121,16 @@ for off, oid, ow, why in obs:
     assert off in set(starts) or after_bl or scratch_dead(off), f'observation gate neither at a function entry, after a bl nor before a call with x9–x17 unread {off:#x}'
     assert off < TEXT_END and off not in kinds and not any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'observation gate conflicts with a rewrite site {off:#x}'
     put_branch(off, site_obs(off, oid, w)); stat('obs')
+if UE_MALLOC:
+    # Gate on each cut constructor call itself: the original instruction is now the nop, x0 is the allocator
+    # object the caller already made, and x9-x17 are caller-saved at a call site, so the gate may clobber them.
+    # Parameter 1 (upper bits) tells hle_uemalloc.c the object is in x0, not x19 as the per-build gates have it.
+    for off in UE_MALLOC[0]:
+        w = struct.unpack_from('<I', IMG, off)[0]
+        assert w == 0xD503201F, f'ue_malloc gate original instruction is not the cut nop {off:#x}: {w:08x}'
+        assert off < TEXT_END and off not in kinds and not any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'ue_malloc gate conflicts with a rewrite site {off:#x}'
+        put_branch(off, site_obs(off, 21 | 1 << 8, w)); stat('obs')
+        obs.append((off, 21 | 1 << 8, f'{w:08x}', 'FMallocBinned3 constructor call cut (ue_malloc.py): x0 is the allocator object; host puts its vtable in (hle_uemalloc.c)'))
 
 # ---- Address regions (every module that defines the SDK's VammManager: sdk) ----
 # Three observation gates, found by the SDK's own symbols in any build, let the host keep the table of address regions (hle_svc.c "Address regions"): the alias region space each takes,
@@ -1471,13 +1510,14 @@ else:
     open(P('patched.bin'), 'wb').write(IMG + bytearray(PATCH_OFF - len(IMG)) + patch)
 import hashlib
 with open(os.path.join(outdir, 'build_src.sha256'), 'w') as f:   # the same for every module: the rewriter and every patch file, by path from dm/tools
-    for src_ in (os.path.abspath(__file__), nso.__file__, nso_code.__file__, nso_asm.__file__, *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
+    for src_ in (os.path.abspath(__file__), nso.__file__, nso_code.__file__, nso_asm.__file__, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ue_malloc.py'), *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
 with open(P('fixups.tsv'), 'w') as f:
     f.write(f'# PATCH_OFF\t{PATCH_OFF:#x}\n# KEY_PAGE_OFF\t{KEY_PAGE_OFF:#x}\n# KEY_PAGE_SIZE\t0x4000\n# TEXT_END\t{TEXT_END:#x}\n# RO_OFF\t{RO_OFF:#x}\n# DATA_OFF\t{DATA_OFF:#x}\n')
     if FAR: f.write(f'# IMAGE_SIZE\t{IMAGE_SIZE:#x}\n# FILE_IMAGE_LEN\t{FILE_IMAGE_LEN:#x}\n')   # patch area before the base (negative PATCH_OFF): whole image size, length of the image part of the file
     for k in KEY_INDEX: f.write(f'# KEY_{k}_IDX\t{KEY_INDEX[k]}\n')
     if FS_STATE_OFF: f.write(f'# FPS_STATE_OFF\t{FS_STATE_OFF:#x}\n')   # frame step state page (FRAME_STEP): the loader writes the target fps there
     if RENDER_SCALE: f.write('# RENDER_SCALE\t1\n')   # a render-scale stub reads state +0x10 (the loader ignores the key; dm/games/settings.py offers the setting by it)
+    if UE_MALLOC: f.write(f'# UE_MALLOC_VT\t{UE_MALLOC[1]:#x}\n# UE_MALLOC_SLOT\t{UE_MALLOC[2]}\n')   # FMallocBinned3 vtable + name-getter slot (ue_malloc.py); hle_uemalloc.c fills the host vtable for that layout
     if NAME == 'main':
         for capability in PATCHES['CAPABILITIES'].get(BUILD_ID, ()):
             assert re.fullmatch(r'[A-Z][A-Z0-9_]*', capability), f'invalid capability {capability}'
