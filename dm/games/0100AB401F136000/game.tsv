@@ -35,6 +35,11 @@ zip_store	.nro:.pak:.ttf:.metallib
 # 62 GB AllocateAddressRegion request to the alias room at the host gate instead (hle_svc.c region_ask). Whether
 # the engine allocator also needs the FMallocBinned3 host-allocator cut is open until a boot reaches it.
 region_cap	1
+# FMallocBinned3 host-allocator cut: the rewriter finds the constructor by the engine's own Binned3
+# name/getter/vtable chain (dm/tools/ue_malloc.py, no fixed addresses), cuts its calls, and the host
+# installs its malloc-zone vtable (hle_uemalloc.c). Run #24: with region_cap alone the engine still
+# believed the region was 62 GB and the allocator recursed to stack overflow in main DT_INIT.
+ue_malloc_cut	1
 mem_reserve	0x140000000
 mem_alias	0x118000000
 mem_stack	0x10000000
