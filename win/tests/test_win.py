@@ -285,6 +285,25 @@ class SeparateRomfs(unittest.TestCase):
             self.assertFalse([n for n in names if n.endswith(('/romfs', '/romfs.img')) or '/romfs/' in n], names)
 
 
+    def test_separate_build_import_screen_asks_for_image_not_folder(self):
+        # The universal workflow artifact is IPA + "<Game>-RomFS.img": the no-data screen must ask for that image (launcher layout,
+        # Import button in Play's place), not the split build's romfs/msl/aoc data folder the artifact does not contain
+        pl = build_app.data_help_plist('', 'NO', Path('RomFS.img'), True, 'Guilty-Gear-Strive-USA', 15_494_563_395)
+        self.assertEqual(pl, {'NXWSeparateRomFS': True, 'NXWDataSize': '14.4 GB'})
+        self.assertEqual(build_app.data_help_plist('1', 'YES', Path('romfs'), False, 'Game', 3 << 30),
+                         {'NXWDataFolder': 'Game-data', 'NXWDataSize': '3.0 GB'})
+        self.assertEqual(build_app.data_help_plist('', 'YES', Path('romfs'), False, 'Game', 1), {})
+        help_m = (REPO / 'win/ios/DataHelp.m').read_text(); main_m = (REPO / 'dm/ios/Sources/main.m').read_text()
+        self.assertIn('NXWSeparateRomFS', help_m); self.assertIn('Import game data', help_m)
+        self.assertIn('multiplier:2.0 / 3.0', help_m)          # launcher split: card a third, list two thirds
+        self.assertIn('prominentGlassButtonConfiguration', help_m)   # Play's glass button, iOS 26
+        self.assertNotIn('systemPinkColor', help_m)
+        self.assertIn('romfs_image_in', main_m)                  # any .img name in Documents is accepted, no rename
+        y = (REPO / '.github/workflows/universal-ipa.yml').read_text()
+        self.assertEqual(y.count('INSTALL.txt'), 4)              # written and uploaded by both jobs
+        self.assertIn('Import game data', y)
+
+
 def odc(name, mode, data=b'', ino=1):
     n = name.encode() + b'\0'
     h = b'070707' + b'%06o' % 0 + b'%06o' % ino + b'%06o' % mode + b'%06o' % 0 * 2 + b'%06o' % 1 + b'%06o' % 0 + b'%011o' % 0 + b'%06o' % len(n) + b'%011o' % len(data)
