@@ -126,5 +126,24 @@ class ShaderWatchLinux(unittest.TestCase):
             self.assertEqual((r['step'], r['done'], r['total']), ('cache check', 1, 2))
 
 
+class ShaderShard(unittest.TestCase):
+    def test_parse(self):
+        self.assertIsNone(nsp.parse_shader_shard(None))
+        self.assertEqual(nsp.parse_shader_shard('2/4'), (2, 4))
+        for bad in ('4/4', '0/0', 'x', '1/99', '-1/4'):
+            with self.assertRaises(nsp.BuildError): nsp.parse_shader_shard(bad)
+
+    def test_partition_disjoint_complete_pairs_together(self):
+        keys = {f'{i:016x}' for i in range(4000)}
+        pairs = {f'{i:016x}': {f'{i + 1:016x}'} for i in range(0, 400, 2)}   # vertex -> pixel
+        shards = [set(nsp.shard_subset(keys, pairs, (i, 4))) for i in range(4)]
+        self.assertEqual(set().union(*shards), keys)
+        self.assertEqual(sum(len(x) for x in shards), len(keys))   # disjoint
+        for v, ps in pairs.items():
+            home = next(i for i, x in enumerate(shards) if v in x)
+            self.assertTrue(ps <= shards[home], 'paired pixel shader split from its vertex shader')
+        for x in shards: self.assertTrue(700 < len(x) < 1300, len(x))   # hash-balanced, not contiguous blocks
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -143,5 +143,14 @@ class NspScript(unittest.TestCase):
             self.assertEqual(ran[-1].get('DM_ALLOW_OTHER_SPIRV_CROSS'), '1' if allow else None)
 
 
+class WantFile(unittest.TestCase):
+    def test_expand(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / 'want.txt'; f.write_text('aaaa\n# comment\n\nbbbb\n')
+            self.assertEqual(own_compilers.expand_want(['pkg', 'cache', '--want-file', str(f)]),
+                             ['pkg', 'cache', 'aaaa', 'bbbb'])
+            self.assertEqual(own_compilers.expand_want(['pkg', 'cache']), ['pkg', 'cache'])
+
+
 if __name__ == '__main__':
     unittest.main()
