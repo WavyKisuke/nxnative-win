@@ -172,7 +172,44 @@ if (os.name == 'nt' or os.environ.get('NXW_LINUX')) and not os.environ.get('NXW_
     # is the MSL and the JSON beside them. An empty file is written in place of each, with no process at all (starting one costs about 0.35 s here, as much as the compile),
     # which halves the shader stage. NXW_MAC_METAL=1 compiles them for real
     _run = subprocess.run
+    def _one_launch(args, a, k):
+        """NXW_METAL_ONE_LAUNCH=1: ios_metal.compile's two launches per shader (metal -c msl -o air, then
+        metallib air -o lib) as one: metal without -c compiles and links straight to a metallib (the man
+        page's no-stage mode), parked beside the .air; the metallib call then just moves it into place.
+        On Linux each launch is a Wine start, so this halves that tax. Any failure falls back to the
+        original two launches. Opt-in until an A/B run proves byte-identical libraries on metal.exe"""
+        if os.environ.get('NXW_METAL_ONE_LAUNCH') != '1': return None
+        if not (isinstance(args, (list, tuple)) and len(args) > 4 and isinstance(args[0], str)
+                and args[0].replace('\\', '/').rsplit('/', 1)[-1].lower() in ('xcrun', 'xcrun.exe')
+                and args[1] in ('-sdk', '--sdk') and str(args[2]).startswith('iphone') and '-o' in args):
+            return None
+        args = [os.fspath(x) if isinstance(x, os.PathLike) else x for x in args]
+        out = args[args.index('-o') + 1]
+        if args[3] == 'metallib':
+            pending = args[4] + '.one-launch.metallib' if len(args) > 4 else ''
+            if pending and os.path.isfile(pending):
+                os.replace(pending, out)
+                return subprocess.CompletedProcess(args, 0, b'' if not k.get('text') else '', b'' if not k.get('text') else '')
+            return None
+        if args[3] != 'metal' or '-c' not in args: return None
+        sources = [x for x in args[4:] if isinstance(x, str) and x.endswith('.metal')]
+        if len(sources) != 1: return None
+        pending = out + '.one-launch.metallib'
+        linked = [x for x in args if x != '-c']
+        linked[linked.index('-o') + 1] = pending
+        try:
+            r = _run(_map(linked), *a, **{**k, 'check': False})
+        except OSError:
+            return None
+        if r.returncode == 0 and os.path.isfile(pending) and os.path.getsize(pending) > 0:
+            with _open(out, 'wb'): pass   # the .air placeholder the caller may stat/delete; the library is parked beside it
+            return subprocess.CompletedProcess(args, 0, r.stdout, r.stderr)
+        try: os.unlink(pending)
+        except OSError: pass
+        return None   # fall back to metal -c + metallib, exactly as without the switch
     def _run_fast(args, *a, **k):
+        one = _one_launch(args, a, k)
+        if one is not None: return one
         if (not os.environ.get('NXW_MAC_METAL') and isinstance(args, (list, tuple)) and len(args) > 4 and isinstance(args[0], str)
                 and args[0].replace('\\', '/').rsplit('/', 1)[-1].lower() in ('xcrun', 'xcrun.exe') and args[1] in ('-sdk', '--sdk') and str(args[2]).startswith('macosx')
                 and args[3] in ('metal', 'metallib') and '-o' in args):
