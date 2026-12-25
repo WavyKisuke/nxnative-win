@@ -80,9 +80,21 @@ def frameworks(sdk, files):
 
 
 # ---- compile + link ----
+MCPU_CANDIDATES = ['apple-a18', 'apple-a17', 'apple-a16', 'apple-a15', 'apple-a14', 'apple-a13', 'apple-a12']
+def pick_mcpu(clang, target, run=subprocess.run):
+    """The newest Apple CPU this clang accepts (dm/ios/project.yml asks Xcode for apple-a18; older upstream LLVM does not know it, so the Windows/Linux clang in the workflows rejects it and every file fails). The host assembly needs LSE atomics,
+    which every Apple chip since A12 has, so any candidate is correct; newer only tunes scheduling. NXW_MCPU overrides."""
+    want = os.environ.get('NXW_MCPU')
+    for cpu in ([want] if want else MCPU_CANDIDATES):
+        r = run([str(clang), '-target', target, f'-mcpu={cpu}', '-x', 'c', '-', '-fsyntax-only'], input='int nxw_mcpu_probe;', capture_output=True, text=True)
+        if r.returncode == 0:
+            if cpu != MCPU_CANDIDATES[0]: t(f'clang does not know -mcpu={MCPU_CANDIDATES[0]}; using -mcpu={cpu} (LSE atomics are present since apple-a12)')
+            return cpu
+    die(f'clang accepts none of {", ".join(MCPU_CANDIDATES)} for {target}: install a newer LLVM (or set NXW_MCPU to a CPU it knows with LSE atomics)')
+
 def compile_all(clang, sdk, files, incs, obj_dir, extra_defs):
     target = f'arm64-apple-ios{tc.setting("ios_deployment", tc.IOS_DEPLOYMENT)}'
-    common = ['-target', target, '-isysroot', str(sdk), '-Os', '-mcpu=apple-a18', '-w', '-fno-common', '-DNS_BLOCK_ASSERTIONS=1', *extra_defs] + [f'-I{i}' for i in incs]
+    common = ['-target', target, '-isysroot', str(sdk), '-Os', f'-mcpu={pick_mcpu(clang, target)}', '-w', '-fno-common', '-DNS_BLOCK_ASSERTIONS=1', *extra_defs] + [f'-I{i}' for i in incs]
     obj_dir.mkdir(parents=True, exist_ok=True)
     jobs, objs = [], []
     for f in files:
