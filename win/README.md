@@ -9,7 +9,7 @@ Verified on Windows 11 with LLVM 23.1.4, Metal Developer Tools for Windows 6.2 (
 
 - **Shaders:** a test MSL shader compiles to `.metallib` for both `air64-apple-ios18.0` and macOS.
 - **Compile:** `win/compile_check.py` compiles all 134 app sources: host, NVN-on-Metal 4, libvpx, the iOS front end and `Launcher.m`.
-- **Link:** `ld64.lld` links the app with no undefined symbols. The SDK's stubs list only `arm64e`, and `arm64` links against them. With a synthetic rewritten module, `gen_embed.py`'s sections and the `-segprot` W segment come out as on a Mac.
+- **Link:** `ld64.lld` links the app with no undefined symbols. The SDK's stubs list only `arm64e` (Xcode 27 adds an `arm64e.x1` slice, which extraction renames to `arm64e`: released `ld64.lld` rejects the new name), and `arm64` links against them. With a synthetic rewritten module, `gen_embed.py`'s sections and the `-segprot` W segment come out as on a Mac.
 - **Unit tests:** `win/tests/test_win.py` passes.
 
 ## How each macOS step is replaced
