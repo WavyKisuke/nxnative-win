@@ -303,6 +303,48 @@ class SeparateRomfs(unittest.TestCase):
         self.assertEqual(y.count('INSTALL.txt'), 4)              # written and uploaded by both jobs
         self.assertIn('Import game data', y)
 
+class NroCollection(unittest.TestCase):
+    # The Windows/Linux driver inherits upstream rewrite's collect_nros; build_app verifies the manifest landed before gen_embed.
+    # Guilty Gear registers only the EOS SDK NRO, which collection refuses (online SDK): 0 mapped + 1 refused is complete, while a
+    # missing manifest for a RomFS with .nrr files means collection was skipped and LoadModule would fail on device.
+    def fixture(self, root, manifest=None, nrr=True):
+        sys.path.insert(0, str(REPO / 'dm/tools')); import romfs_image
+        src = root / 'romfs'; (src / 'nro').mkdir(parents=True)
+        if nrr: (src / 'game.nrr').write_bytes(b'NRR0' + bytes(0x400))
+        img = root / 'RomFS.img'; romfs_image.pack(src, img)
+        patched = root / 'patched'; patched.mkdir()
+        if manifest is not None: (patched / 'nro.tsv').write_text(manifest)
+        return patched, img
+
+    def test_refused_only_manifest_is_complete(self):
+        with tempfile.TemporaryDirectory() as d:
+            patched, img = self.fixture(Path(d), '# name\tsha256\tsize\tnrr\twhere\nrefused\t' + 'ab' * 32 + '\t128\tgame.nrr\tloose nro/EOSSDK-Switch-Shipping.nro\n')
+            self.assertEqual(build_app.nro_manifest(patched), (1, []))
+            self.assertIn('0 mapped, 1 refused', build_app.check_nros(patched, img))
+
+    def test_missing_manifest_with_registrations_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            patched, img = self.fixture(Path(d))
+            self.assertIsNone(build_app.nro_manifest(patched))
+            with self.assertRaises(SystemExit): build_app.check_nros(patched, img)
+
+    def test_mapped_nro_needs_rewritten_image(self):
+        with tempfile.TemporaryDirectory() as d:
+            patched, img = self.fixture(Path(d), 'nro0\t' + 'cd' * 32 + '\t128\tgame.nrr\tloose nro/a.nro\n')
+            with self.assertRaises(SystemExit): build_app.check_nros(patched, img)
+            (patched / 'nro0.patched.bin').write_bytes(b'rewritten')
+            self.assertIn('1 mapped, 0 refused', build_app.check_nros(patched, img))
+
+    def test_no_registrations_no_manifest_ok(self):
+        with tempfile.TemporaryDirectory() as d:
+            patched, img = self.fixture(Path(d), nrr=False)
+            self.assertIn('no .nrr registrations', build_app.check_nros(patched, img))
+
+    def test_driver_verifies_collection(self):
+        src = (WIN / 'build_ipa_windows.py').read_text()
+        self.assertIn("tab = out / 'nro.tsv'", src); self.assertIn('NRO collection did not run', src)
+        self.assertIn('DM_DT_INIT_WATCH', (REPO / 'dm/host/loader.c').read_text())
+
 
 def odc(name, mode, data=b'', ino=1):
     n = name.encode() + b'\0'
