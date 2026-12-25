@@ -365,6 +365,21 @@ class NroCollection(unittest.TestCase):
         thread = (REPO / 'dm/host/hle_thread.c').read_text()
         self.assertIn('dm_svc_history_dump();', thread)
 
+    def test_region_cap_and_symbolicated_dump_wired(self):
+        # Guilty Gear run #23: legit condvar wait in init_array[13], no address region logged.
+        # The profile must not cap the engine region by game_args (nninitStartup reserves it
+        # only without the argument); region_cap shrinks the 62 GB request at the host gate,
+        # and the hang dump names backtrace frames by nearest defined symbol.
+        tsv = (REPO / 'dm/games/0100AB401F136000/game.tsv').read_text()
+        self.assertIn('region_cap\t1', tsv)
+        self.assertNotIn('-SwitchVirtualAddressSpaceSize', tsv.split('region_cap')[1])
+        self.assertIn('DM_GAME_REGION_CAP', (REPO / 'dm/games/game.py').read_text())
+        svc = (REPO / 'dm/host/hle_svc.c').read_text()
+        self.assertIn('DM_GAME_REGION_CAP || getenv("DM_REGION_CAP")', svc)
+        self.assertIn('address region ask', svc)
+        self.assertIn('dm_module_nearest_sym', (REPO / 'dm/host/loader.c').read_text())
+        self.assertIn('dm_module_nearest_sym(fmod[k]', (REPO / 'dm/host/hle_thread.c').read_text())
+
 
 def odc(name, mode, data=b'', ino=1):
     n = name.encode() + b'\0'
