@@ -659,10 +659,15 @@ void dm_run_dt_init(module_t *m) {
     LOG("%s: DT_INIT done in %.1f ms", m->name, (now_ns() - w.t0) / 1e6);
 }
 
-// Plays the role of rtld's InitModules (rtld+0x830): call each module's DT_INIT in forward order of the load list.
+// Plays the role of rtld's InitModules (rtld+0x830): call each module's DT_INIT. The order is reverse of the load list:
+// modules later in the list are the ones the earlier ones depend on, so the sdk module's DT_INIT, which constructs the
+// libc++ globals (std::cout and friends), runs before main's static initializers, which already use them. Forward order
+// hung Guilty Gear Strive in main's DT_INIT: a constructor (main+0x80b0a8) reached a condition-variable wait on a
+// zeroed sdk global (sdk+0xdb807c, svc 0x1C, the only guest thread) that only the sdk module's own initialization
+// could satisfy, and that had not run yet.
 // The timing is decided by nn::init::Start: after nninitStartup and _init_libc2, before nnMain (the 4th argument callback of Start).
 void run_module_inits(void) {
-    for (int i = 0; i < g_nmod; i++) {
+    for (int i = g_nmod - 1; i >= 0; i--) {
         module_t *m = &g_mod[i];
         if (!m->init || m->nro) continue;   // an NRO's init runs when the game loads it (hle_ro.c)
         dm_run_dt_init(m);
