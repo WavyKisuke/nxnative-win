@@ -661,6 +661,11 @@ jobs:
           if ($romfs -and $env:OUTPUT_MODE -ne "ipa-only") { Copy-Item $romfs.FullName (Join-Path $out "$env:OUTPUT_NAME-RomFS.img") }
           @"
           Install $env:OUTPUT_NAME.ipa (sign it with your usual tool), then open the app.
+          The IPA already asks for Increased Memory Limit in its signature: keep/enable
+          that capability in your signing tool. In LiveContainer the limit is
+          LiveContainer's own App ID's, not this IPA's: add Increased Memory Limit to
+          LiveContainer with GetMoreRam (free Apple ID) and reinstall LiveContainer,
+          then check Memory available in the launcher (about 6 GB on, 3.4 GB off).
           It was built small: tap "Import game data" and pick $env:OUTPUT_NAME-RomFS.img
           from this artifact. The image name can stay as it is; no data folder is needed.
           Or copy the .img into the app's folder in the Files app (On My iPhone/iPad > the app),
@@ -1413,6 +1418,11 @@ jobs:
           fi
           cat > "$OUT_DIR/INSTALL.txt" <<EOF
           Install ${OUTPUT_NAME}.ipa (sign it with your usual tool), then open the app.
+          The IPA already asks for Increased Memory Limit in its signature: keep/enable
+          that capability in your signing tool. In LiveContainer the limit is
+          LiveContainer's own App ID's, not this IPA's: add Increased Memory Limit to
+          LiveContainer with GetMoreRam (free Apple ID) and reinstall LiveContainer,
+          then check Memory available in the launcher (about 6 GB on, 3.4 GB off).
           It was built small: tap "Import game data" and pick ${OUTPUT_NAME}-RomFS.img
           from this artifact. The image name can stay as it is; no data folder is needed.
           Or copy the .img into the app's folder in the Files app (On My iPhone/iPad > the app),
