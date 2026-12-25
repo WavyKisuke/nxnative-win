@@ -346,12 +346,24 @@ class NroCollection(unittest.TestCase):
         self.assertIn('DM_DT_INIT_WATCH', (REPO / 'dm/host/loader.c').read_text())
 
     def test_module_inits_run_dependencies_first(self):
-        # Guilty Gear hung in main's DT_INIT waiting on a zeroed sdk global: main's constructors ran
-        # before the sdk module's DT_INIT constructed the libc++ globals they use. rtld runs the
-        # last module first, so run_module_inits must walk the load list in reverse.
+        # rtld runs the last module first (upstream acd6bd0): run_module_inits must walk the load
+        # list in reverse so dependencies initialize before dependents. (Guilty Gear still hangs
+        # in main's DT_INIT with sdk/subsdk0 first, so order was not its cause; see the game note.)
         src = (REPO / 'dm/host/loader.c').read_text()
         body = src[src.index('void run_module_inits(void)'):]
         self.assertIn('for (int i = g_nmod - 1; i >= 0; i--)', body[:body.index('\n}')])
+
+    def test_dt_init_hang_diagnostics_wired(self):
+        # A DT_INIT hang dump must name the constructor and the SVCs before the wait: the watchdog
+        # prints the init_array entry offsets once, and the thread dump prints the SVC history ring
+        # that svc_dispatch records (with the lock word on entry for synchronization SVCs).
+        loader = (REPO / 'dm/host/loader.c').read_text()
+        self.assertIn('init_array[%llu..]', loader)
+        svc = (REPO / 'dm/host/hle_svc.c').read_text()
+        self.assertIn('void dm_svc_history_dump(void)', svc)
+        self.assertIn('svc_hist_pre(num, regs)', svc)
+        thread = (REPO / 'dm/host/hle_thread.c').read_text()
+        self.assertIn('dm_svc_history_dump();', thread)
 
 
 def odc(name, mode, data=b'', ino=1):
