@@ -14,6 +14,11 @@ name: Universal IPA Builder (Windows + Linux)
 #   exefs-romfs       _build/exefs/* plus romfs.romfs (romfs_index.json
 #                     and shader_cache.* may ride along; shader_cache is
 #                     logged and ignored, shaders still compile)
+# shards > 1: that many matrix jobs per runner compile disjoint shader
+# subsets in parallel (--shader-shard i/n --shaders-only; vertex/pixel
+# pairs stay together), upload shader/cache + shader/ios, and the final
+# job merges them, restores every shader from the merged CAS, stamps,
+# packs and saves the merged cache. shards=1 is the original single job.
 # Extracted layouts build with --existing-build --title-id and need no
 # original packages and no prod.keys; the game must have a profile in
 # dm/games. Package layout uses the normal NSP path.
@@ -59,6 +64,16 @@ on:
         required: true
         type: string
         default: "Game-USA"
+      shards:
+        description: "Shader compile shards (parallel runners per OS; 1 = single job)"
+        required: true
+        type: choice
+        default: "1"
+        options:
+          - "1"
+          - "2"
+          - "4"
+          - "8"
       output_mode:
         description: "Artifacts to keep"
         required: true
@@ -78,9 +93,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-windows:
-    name: Build IPA (Windows)
-    if: inputs.runner == 'windows' || inputs.runner == 'both'
+  shard-windows:
+    name: Shader shard Windows ${{ matrix.shard }}/${{ inputs.shards }}
+    if: (inputs.runner == 'windows' || inputs.runner == 'both') && inputs.shards != '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.shards == '2' && '[0,1]' || inputs.shards == '4' && '[0,1,2,3]' || inputs.shards == '8' && '[0,1,2,3,4,5,6,7]' || '[0]') }}
     runs-on: windows-2025
     timeout-minutes: 360
     env:
@@ -322,6 +341,308 @@ jobs:
             "PROD_KEYS_PATH=$keys" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           }
 
+      - name: Compile shader shard
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "output"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $ipa = Join-Path $out "$env:OUTPUT_NAME.ipa"
+          if ($env:EXTRACTED -eq "1") {
+            python win/build_ipa_windows.py "$env:GAME_BUILD" --existing-build --title-id "$env:TITLE_ID" --package "$env:PACKAGE_VERSION" --platform ios --gpu none --allow-other-metal --allow-other-spirv-cross --romfs separate --keep-extracted --shader-shard "${{ matrix.shard }}/${{ inputs.shards }}" --shaders-only --out $ipa
+          } else {
+            python win/build_ipa_windows.py "$env:GAME_INPUT" -k "$env:PROD_KEYS_PATH" --package "$env:PACKAGE_VERSION" --platform ios --gpu none --allow-other-metal --allow-other-spirv-cross --romfs separate --keep-extracted --shader-shard "${{ matrix.shard }}/${{ inputs.shards }}" --shaders-only --out $ipa
+          }
+
+      # Save even when the build failed after compiling some shaders: the
+      # CAS publishes per shader (atomic rename), so partial progress is
+      # reusable. On an exact key hit the primary key already exists and
+      # caches are immutable, so save under a run-suffixed key instead:
+      # restore-keys prefix matching picks it up next run, preserving any
+      # shaders compiled this run that the restored cache lacked.
+      - name: Upload shader shard
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shader-shard-Windows-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/prepared/stage/*_build/shader/cache
+            ${{ runner.temp }}/prepared/stage/*_build/shader/ios
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 1
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.output_name }}-Windows-diagnostics-shard-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/prepared/stage/*_build/logs/*.log
+            ${{ runner.temp }}/prepared/stage/*_build/profile/*/*.tsv
+            ${{ runner.temp }}/prepared/stage/*_build/profile/*/*.md
+          if-no-files-found: ignore
+          retention-days: 30
+  build-windows:
+    name: Build IPA (Windows)
+    needs: shard-windows
+    if: always() && (inputs.runner == 'windows' || inputs.runner == 'both') && (needs.shard-windows.result == 'success' || needs.shard-windows.result == 'skipped')
+    runs-on: windows-2025
+    timeout-minutes: 360
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      GH_TOKEN: ${{ secrets.PORTS_TOKEN }}
+      TITLE_ID: ${{ inputs.title_id }}
+      PACKAGE_VERSION: ${{ inputs.package_version }}
+      PREPARED_TAG: ${{ inputs.prepared_build_tag }}
+      OUTPUT_NAME: ${{ inputs.output_name }}
+      OUTPUT_MODE: ${{ inputs.output_mode }}
+      PROD_KEYS_CONTENT: ${{ secrets.PROD_KEYS }}
+
+    steps:
+      - name: Checkout NXNative Windows
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Validate inputs and required secrets
+        shell: pwsh
+        env:
+          PREPARED_URL: ${{ inputs.prepared_build_url }}
+        run: |
+          # The link may carry a download token in its query: mask it
+          # before anything can echo it, and never print it ourselves.
+          # (It still shows in the run's dispatch inputs, so prefer a
+          # public or short-lived link over a long-lived token.)
+          if ($env:PREPARED_URL) {
+            Write-Host "::add-mask::$env:PREPARED_URL"
+            $q = ($env:PREPARED_URL -split '\?', 2)[1]
+            if ($q) { Write-Host "::add-mask::$q" }
+          }
+          if ($env:TITLE_ID -notmatch '^[0-9A-Fa-f]{16}$') { throw "title_id must be 16 hex characters." }
+          "TITLE_ID=$($env:TITLE_ID.ToUpperInvariant())" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          if ($env:PACKAGE_VERSION -notmatch '^v[0-9]+$') { throw "package_version must look like v0 or v524288." }
+          if ($env:OUTPUT_NAME -notmatch '^[A-Za-z0-9._-]+$') { throw "output_name may only contain letters, numbers, dot, dash and underscore." }
+          if ([bool]$env:PREPARED_TAG -eq [bool]$env:PREPARED_URL) { throw "Give exactly one of prepared_build_tag (Ports release) or prepared_build_url (direct link)." }
+          if ($env:PREPARED_TAG -and $env:PREPARED_TAG -notmatch '^[A-Za-z0-9._-]+$') { throw "prepared_build_tag contains unsupported characters." }
+          if ($env:PREPARED_URL -and ($env:PREPARED_URL -notmatch '^https://[^/@\s]+(/[^\s]*)?$')) { throw "prepared_build_url must be an https link without embedded credentials." }
+          # PORTS_TOKEN is still required with a direct link: the Apple
+          # tools (Metal tools + Xcode) come from the Ports Tools release.
+          if (-not $env:GH_TOKEN) { throw "Missing PORTS_TOKEN secret with read access to WavyKisuke/Ports (needed for the Apple tools release)." }
+          if (-not $env:PROD_KEYS_CONTENT) { Write-Host "::warning::No PROD_KEYS secret: extracted layouts build without it, a package-layout archive will fail at staging." }
+
+      - name: Free Windows runner disk space
+        shell: pwsh
+        run: |
+          Get-PSDrive -Name C | Format-List
+          foreach ($p in @(
+            "C:\hostedtoolcache\windows\Python",
+            "C:\Program Files\Microsoft Visual Studio\Shared\Anaconda3_2024.10",
+            "C:\Program Files\Microsoft Visual Studio\Shared\Anaconda3_2023.09",
+            "C:\Program Files\Android",
+            "C:\Program Files\Docker"
+          )) {
+            if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue }
+          }
+          choco install 7zip llvm -y --no-progress
+          Get-PSDrive -Name C | Format-List
+
+      - name: Set up Python and .NET
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Install Python build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install lz4 capstone fonttools pillow unicorn "backports.zstd; python_version < '3.14'"
+
+      - name: Download Apple tools from Ports Tools release
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP "nxw-tools"
+          $downloads = Join-Path $env:RUNNER_TEMP "nxw-downloads"
+          $sdkOut = Join-Path $env:GITHUB_WORKSPACE "win/sdk/out"
+          New-Item -ItemType Directory -Force -Path $tools,$downloads,$sdkOut | Out-Null
+
+          $zstdZip = Join-Path $downloads "zstd-windows.zip"
+          gh release download --repo facebook/zstd --pattern "*win64.zip" --dir $downloads
+          $zstdArchive = Get-ChildItem $downloads -Filter "*win64.zip" | Select-Object -First 1
+          if (-not $zstdArchive) { throw "Could not download the official Windows zstd release archive." }
+          $zstdOut = Join-Path $tools "zstd"
+          New-Item -ItemType Directory -Force -Path $zstdOut | Out-Null
+          7z x $zstdArchive.FullName "-o$zstdOut" -y | Out-Host
+          $zstdExe = Get-ChildItem $zstdOut -Filter "zstd.exe" -File -Recurse | Select-Object -First 1
+          if (-not $zstdExe) { throw "The official zstd archive did not contain zstd.exe." }
+          $zstdExe.DirectoryName | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+
+          gh release download Tools --repo WavyKisuke/Ports --pattern "Metal_Developer_Tools6.2Windows.exe" --pattern "Xcode_27.3.xip" --dir $downloads
+          $metalInstaller = Join-Path $downloads "Metal_Developer_Tools6.2Windows.exe"
+          $xip = Join-Path $downloads "Xcode_27.3.xip"
+          if (-not (Test-Path $metalInstaller)) { throw "Metal Developer Tools 6.2 asset was not downloaded from Ports/Tools." }
+          if (-not (Test-Path $xip)) { throw "Xcode 27.3 XIP asset was not downloaded from Ports/Tools." }
+
+          $metalOut = Join-Path $tools "metal-package"
+          New-Item -ItemType Directory -Force -Path $metalOut | Out-Null
+          7z x $metalInstaller "-o$metalOut" -y | Out-Host
+          $metalExe = Get-ChildItem $metalOut -Filter "metal.exe" -File -Recurse | Select-Object -First 1
+          $metallibExe = Get-ChildItem $metalOut -Filter "metallib.exe" -File -Recurse | Select-Object -First 1
+          if (-not $metalExe -or -not $metallibExe) {
+            throw "Could not unpack metal.exe and metallib.exe from the Ports Metal Developer Tools asset."
+          }
+          $metalRoot = $metalExe.Directory.Parent.FullName
+
+          python win/sdk/extract_xip.py $xip $sdkOut
+          $iosSdk = Get-ChildItem $sdkOut -Directory -Filter "iPhoneOS*.sdk" | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $iosSdk) { throw "Xcode 27.3 extraction did not produce an iPhoneOS*.sdk folder." }
+
+          # SPIRV-Cross from the pinned upstream commit (dm/gfx/tools/own_compilers.py SPIRV_COMMIT): the chain lock hashes the shipped Mac
+          # binary, which no Windows build can byte-match, so the source is pinned and --allow-other-spirv-cross lets that build through
+          $spirvCommit = "41c2648c7d1d45b9c97922af2f6ad75e26802c29"
+          $spirvSource = Join-Path $tools "SPIRV-Cross"
+          git clone --filter=blob:none --no-checkout https://github.com/KhronosGroup/SPIRV-Cross.git $spirvSource
+          git -C $spirvSource fetch --depth 1 origin $spirvCommit
+          git -C $spirvSource checkout --detach FETCH_HEAD
+          $spirvHead = git -C $spirvSource rev-parse HEAD
+          if ($spirvHead -ne $spirvCommit) { throw "SPIRV-Cross checkout is $spirvHead, not the pinned $spirvCommit." }
+          $env:SOURCE_DATE_EPOCH = git -C $spirvSource log -1 --format=%ct
+          cmake -S $spirvSource -B (Join-Path $spirvSource "build") -DCMAKE_BUILD_TYPE=Release -DSPIRV_CROSS_CLI=ON -DSPIRV_CROSS_ENABLE_TESTS=OFF -DSPIRV_CROSS_SKIP_INSTALL=ON
+          cmake --build (Join-Path $spirvSource "build") --config Release --target spirv-cross
+          $spirvExe = Get-ChildItem (Join-Path $spirvSource "build") -Filter "spirv-cross.exe" -File -Recurse | Where-Object FullName -Match "\\Release\\" | Select-Object -First 1
+          if (-not $spirvExe) { $spirvExe = Get-ChildItem (Join-Path $spirvSource "build") -Filter "spirv-cross.exe" -File -Recurse | Select-Object -First 1 }
+          if (-not $spirvExe) { throw "SPIRV-Cross CLI build did not produce spirv-cross.exe." }
+          Write-Host "spirv-cross pinned commit $spirvCommit :"
+          & $spirvExe.FullName --revision
+          & $spirvExe.FullName --version
+          "DM_SPIRV_CROSS_COMMIT=$spirvCommit" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+          $cfg = @{
+            llvm = (Join-Path $env:ProgramFiles "LLVM")
+            metal_tools = $metalRoot
+            ios_sdk = $iosSdk.FullName
+            spirv_cross_dir = $spirvExe.DirectoryName
+            zstd_dir = $zstdExe.DirectoryName
+            bundle_prefix = "org.nxnativewindows"
+          } | ConvertTo-Json
+          Set-Content -Path "win/toolchain.json" -Value $cfg -Encoding utf8
+          Remove-Item $xip -Force
+          python win/doctor.py
+
+      - name: Download and stage prepared game build
+        shell: pwsh
+        env:
+          PREPARED_URL: ${{ inputs.prepared_build_url }}
+        run: |
+          $download = Join-Path $env:RUNNER_TEMP "prepared"
+          $stageDir = Join-Path $download "stage"
+          New-Item -ItemType Directory -Force -Path $download,$stageDir | Out-Null
+          $archive = Join-Path $download "Universal-Game-build.tar.zst"
+          $kind = "tar.zst"
+          if ($env:PREPARED_URL) {
+            # Direct link (or Drive share link): one archive file, kind
+            # sniffed from magic bytes; the URL itself is never logged.
+            $archive = Join-Path $download "prepared-archive"
+            python win/download_prepared.py --out $archive --github-env $env:GITHUB_ENV
+            if ($LASTEXITCODE -ne 0) { throw "Downloading the prepared archive from the direct link failed (see [download] lines above)." }
+            $envFile = Get-Content $env:GITHUB_ENV
+            $kind = (($envFile | Where-Object { $_ -match '^PREPARED_ARCHIVE_KIND=' } | Select-Object -Last 1) -split '=', 2)[1]
+          } else {
+            gh release download "$env:PREPARED_TAG" --repo WavyKisuke/Ports --pattern "Universal-Game-build.tar.zst.part-*" --dir $download
+            $parts = Get-ChildItem $download -Filter "Universal-Game-build.tar.zst.part-*" | Sort-Object Name
+            if ($parts.Count -lt 1) { throw "No prepared archive parts were found in Ports release $env:PREPARED_TAG." }
+            $out = [System.IO.File]::Create($archive)
+            try { foreach ($part in $parts) { $s = [System.IO.File]::OpenRead($part.FullName); try { $s.CopyTo($out) } finally { $s.Dispose() } } }
+            finally { $out.Dispose() }
+          }
+          if ($kind -eq "tar.zst") {
+            zstd -t $archive
+            zstd -d -f $archive -o (Join-Path $download "Universal-Game-build.tar")
+            7z x (Join-Path $download "Universal-Game-build.tar") "-o$stageDir" -y | Out-Host
+          } elseif ($kind -eq "tar.gz") {
+            # 7z names the inner .tar by stripping .gz, so give it one
+            $gz = "$archive.tar.gz"
+            Move-Item -LiteralPath $archive -Destination $gz -Force
+            $archive = $gz
+            7z x $archive "-o$download" -y | Out-Host
+            $innerTar = Get-ChildItem $download -Filter "*.tar" | Select-Object -First 1
+            if (-not $innerTar) { throw "The .tar.gz archive did not contain a .tar." }
+            7z x $innerTar.FullName "-o$stageDir" -y | Out-Host
+          } else {
+            # tar or zip
+            7z x $archive "-o$stageDir" -y | Out-Host
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Extracting the prepared archive ($kind) failed." }
+
+          $marker = ""
+          $profile = Join-Path $env:GITHUB_WORKSPACE "dm/games/$env:TITLE_ID/game.tsv"
+          if (Test-Path $profile) {
+            $row = Get-Content $profile | Where-Object { $_ -match '^romfs_marker\t' } | Select-Object -First 1
+            if ($row) { $marker = ($row -split "`t")[1].Trim() }
+          }
+          python win/stage_extracted.py --stage $stageDir --title-id "$env:TITLE_ID" --package-version "$env:PACKAGE_VERSION" --marker "$marker" --github-env "$env:GITHUB_ENV"
+          if ($LASTEXITCODE -ne 0) { throw "Staging the prepared archive failed (see [stage] lines above)." }
+
+          Remove-Item -LiteralPath $archive, (Join-Path $download "Universal-Game-build.tar") -Force -ErrorAction SilentlyContinue
+          Get-ChildItem $download -Filter "*.tar" | Remove-Item -Force -ErrorAction SilentlyContinue
+          Get-PSDrive -Name C | Format-List
+
+      # Compiled-shader cache: <title>_build/shader/{cache,ios} holds the
+      # dmsh CAS, the Mac b-<chain> stamp and the iOS libraries + reuse key,
+      # so a rebuild with unchanged chain/profile inputs skips the shader
+      # compile entirely (60k shaders, ~80 min for Guilty Gear) and a
+      # changed chain still hits per-shader. shader/pkg (the split output,
+      # regenerated in minutes) is deliberately not cached. Restored after
+      # staging so the prepared archive cannot overwrite it. Note the
+      # repo-wide Actions cache limit is 10 GB total with LRU eviction;
+      # if this cache grows past that, saves start failing/evicting.
+      # The other OS's cache is a restore fallback: both jobs run the same
+      # metal.exe/metallib.exe and SDK, and every cached library is keyed by
+      # compiler identity + MSL (dmsh_mtlcache) and the CAS fingerprint, so a
+      # cross-OS entry that does not match simply misses and recompiles.
+      - name: Restore compiled shader cache
+        id: shader-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/prepared/stage/*_build/shader/cache
+            ${{ runner.temp }}/prepared/stage/*_build/shader/ios
+          key: shader-${{ runner.os }}-${{ inputs.title_id }}-${{ inputs.package_version }}-${{ hashFiles('dm/gfx/tools/dmsh_*.py', 'dm/gfx/tools/dmsh_chain.lock', 'dm/gfx/tools/own_compilers.py', 'dm/ios/tools/ios_metal.py', 'dm/gfx/nvn/dmsh_chain.h') }}
+          restore-keys: |
+            shader-${{ runner.os }}-${{ inputs.title_id }}-${{ inputs.package_version }}-
+            shader-Linux-${{ inputs.title_id }}-${{ inputs.package_version }}-
+
+      - name: Download shader shards
+        if: inputs.shards != '1'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shader-shard-Windows-*
+          path: ${{ runner.temp }}/shard-artifacts
+
+      - name: Merge shader shards
+        if: inputs.shards != '1'
+        shell: pwsh
+        run: |
+          $dirs = Get-ChildItem (Join-Path $env:RUNNER_TEMP "shard-artifacts") -Directory | ForEach-Object FullName
+          if ($dirs.Count -lt 1) { throw "No shader shard artifacts downloaded." }
+          python win/merge_shader_shards.py (Join-Path $env:RUNNER_TEMP "prepared/stage/$env:TITLE_ID`_build/shader") $dirs
+          if ($LASTEXITCODE -ne 0) { throw "Merging shader shards failed." }
+
+      - name: Write prod.keys
+        shell: pwsh
+        run: |
+          if ($env:EXTRACTED -eq "1") {
+            Write-Host "Extracted layout ($env:LAYOUT): prod.keys not needed, skipping."
+          } else {
+            if (-not $env:PROD_KEYS_CONTENT) { throw "Package layout needs the PROD_KEYS secret (contents of your own prod.keys)." }
+            $keys = Join-Path $env:RUNNER_TEMP "prod.keys"
+            [System.IO.File]::WriteAllText($keys, $env:PROD_KEYS_CONTENT, [System.Text.UTF8Encoding]::new($false))
+            "PROD_KEYS_PATH=$keys" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
       - name: Build unsigned iOS IPA
         shell: pwsh
         run: |
@@ -408,10 +729,13 @@ jobs:
             ${{ runner.temp }}/prepared/stage/*_build/profile/*/*.md
           if-no-files-found: ignore
           retention-days: 30
-
-  build-linux:
-    name: Build IPA (Linux)
-    if: inputs.runner == 'linux' || inputs.runner == 'both'
+  shard-linux:
+    name: Shader shard Linux ${{ matrix.shard }}/${{ inputs.shards }}
+    if: (inputs.runner == 'linux' || inputs.runner == 'both') && inputs.shards != '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.shards == '2' && '[0,1]' || inputs.shards == '4' && '[0,1,2,3]' || inputs.shards == '8' && '[0,1,2,3,4,5,6,7]' || '[0]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
@@ -666,6 +990,361 @@ jobs:
           restore-keys: |
             shader-${{ runner.os }}-${{ inputs.title_id }}-${{ inputs.package_version }}-
             shader-Windows-${{ inputs.title_id }}-${{ inputs.package_version }}-
+
+      - name: Write prod.keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${EXTRACTED:-0}" = "1" ]; then
+            echo "Extracted layout (${LAYOUT:-}): prod.keys not needed, skipping."
+          else
+            if [ -z "${PROD_KEYS_CONTENT:-}" ]; then
+              echo "::error::Package layout needs the PROD_KEYS secret (contents of your own prod.keys)."
+              exit 1
+            fi
+            KEYS_PATH="$RUNNER_TEMP/prod.keys"
+            printf "%s" "$PROD_KEYS_CONTENT" > "$KEYS_PATH"
+            chmod 600 "$KEYS_PATH"
+            echo "PROD_KEYS_PATH=$KEYS_PATH" >> "$GITHUB_ENV"
+          fi
+
+      - name: Compile shader shard
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/output"
+          mkdir -p "$OUT_DIR"
+          IPA_PATH="$OUT_DIR/${OUTPUT_NAME}.ipa"
+
+          # Both layouts go through the Windows/Linux driver so its patches
+          # (oodle emulator, capture stubs, Wine Metal toolchain) apply
+          if [ "${EXTRACTED:-0}" = "1" ]; then
+            SDKROOT="$IOS_SDK" python3 win/build_ipa_windows.py "$GAME_BUILD" \
+              --existing-build \
+              --title-id "$TITLE_ID" \
+              --package "$PACKAGE_VERSION" \
+              --platform ios \
+              --gpu none \
+              --allow-other-metal --allow-other-spirv-cross \
+              --romfs separate \
+              --keep-extracted \
+              --shader-shard "${{ matrix.shard }}/${{ inputs.shards }}" --shaders-only \
+              --out "$IPA_PATH"
+          else
+            SDKROOT="$IOS_SDK" python3 win/build_ipa_windows.py "$GAME_INPUT" \
+              -k "$PROD_KEYS_PATH" \
+              --package "$PACKAGE_VERSION" \
+              --platform ios \
+              --gpu none \
+              --allow-other-metal --allow-other-spirv-cross \
+              --romfs separate \
+              --keep-extracted \
+              --shader-shard "${{ matrix.shard }}/${{ inputs.shards }}" --shaders-only \
+              --out "$IPA_PATH"
+          fi
+
+
+      # Save even when the build failed after compiling some shaders: the
+      # CAS publishes per shader (atomic rename), so partial progress is
+      # reusable. On an exact key hit the primary key already exists and
+      # caches are immutable, so save under a run-suffixed key instead:
+      # restore-keys prefix matching picks it up next run, preserving any
+      # shaders compiled this run that the restored cache lacked.
+      - name: Upload shader shard
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shader-shard-Linux-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/prepared/stage/*_build/shader/cache
+            ${{ runner.temp }}/prepared/stage/*_build/shader/ios
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 1
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.output_name }}-Linux-diagnostics-shard-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/prepared/stage/*_build/logs/*.log
+            ${{ runner.temp }}/prepared/stage/*_build/profile/*/*.tsv
+            ${{ runner.temp }}/prepared/stage/*_build/profile/*/*.md
+          if-no-files-found: ignore
+          retention-days: 30
+  build-linux:
+    name: Build IPA (Linux)
+    needs: shard-linux
+    if: always() && (inputs.runner == 'linux' || inputs.runner == 'both') && (needs.shard-linux.result == 'success' || needs.shard-linux.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      WINEDEBUG: "-all"
+      WINEFSYNC: "1"
+      WINEDLLOVERRIDES: "mscoree,mshtml="
+      GH_TOKEN: ${{ secrets.PORTS_TOKEN }}
+      TITLE_ID: ${{ inputs.title_id }}
+      PACKAGE_VERSION: ${{ inputs.package_version }}
+      PREPARED_TAG: ${{ inputs.prepared_build_tag }}
+      OUTPUT_NAME: ${{ inputs.output_name }}
+      OUTPUT_MODE: ${{ inputs.output_mode }}
+      PROD_KEYS_CONTENT: ${{ secrets.PROD_KEYS }}
+
+    steps:
+      - name: Checkout NXNative Windows
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Validate inputs, required secrets and runner disk
+        shell: bash
+        env:
+          PREPARED_URL: ${{ inputs.prepared_build_url }}
+        run: |
+          set -euo pipefail
+          # The link may carry a download token in its query: mask it
+          # before anything can echo it, and never print it ourselves.
+          # (It still shows in the run's dispatch inputs, so prefer a
+          # public or short-lived link over a long-lived token.)
+          if [ -n "${PREPARED_URL:-}" ]; then
+            echo "::add-mask::$PREPARED_URL"
+            case "$PREPARED_URL" in *\?*) echo "::add-mask::${PREPARED_URL#*\?}" ;; esac
+          fi
+          [[ "$TITLE_ID" =~ ^[0-9A-Fa-f]{16}$ ]] || { echo "::error::title_id must be 16 hex characters."; exit 1; }
+          echo "TITLE_ID=${TITLE_ID^^}" >> "$GITHUB_ENV"
+          [[ "$PACKAGE_VERSION" =~ ^v[0-9]+$ ]] || { echo "::error::package_version must look like v0 or v524288."; exit 1; }
+          [[ "$OUTPUT_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::output_name may only contain letters, numbers, dot, dash and underscore."; exit 1; }
+          if { [ -n "$PREPARED_TAG" ] && [ -n "${PREPARED_URL:-}" ]; } || { [ -z "$PREPARED_TAG" ] && [ -z "${PREPARED_URL:-}" ]; }; then
+            echo "::error::Give exactly one of prepared_build_tag (Ports release) or prepared_build_url (direct link)."
+            exit 1
+          fi
+          if [ -n "$PREPARED_TAG" ]; then
+            [[ "$PREPARED_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::prepared_build_tag contains unsupported characters."; exit 1; }
+          fi
+          if [ -n "${PREPARED_URL:-}" ]; then
+            [[ "$PREPARED_URL" =~ ^https://[^/@[:space:]]+(/[^[:space:]]*)?$ ]] || { echo "::error::prepared_build_url must be an https link without embedded credentials."; exit 1; }
+          fi
+          # PORTS_TOKEN is still required with a direct link: the Apple
+          # tools (Metal tools + Xcode) come from the Ports Tools release.
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::Missing PORTS_TOKEN secret with read access to WavyKisuke/Ports (needed for the Apple tools release)."
+            exit 1
+          fi
+          if [ -z "${PROD_KEYS_CONTENT:-}" ]; then
+            echo "::warning::No PROD_KEYS secret: extracted layouts build without it, a package-layout archive will fail at staging."
+          fi
+          df -h
+          FREE_GB=$(df -BG "$RUNNER_TEMP" | awk 'NR==2 {gsub("G","",$4); print $4}')
+          if [ "${FREE_GB:-0}" -lt 18 ]; then
+            echo "::error::Less than 18 GB free before downloading the Xcode SDK and prepared game archive."
+            exit 1
+          fi
+
+      - name: Install Linux toolchain, Wine, and Python dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm glslang-tools cmake \
+            wine wine64 wine32:i386 p7zip-full zstd cpio \
+            fonts-dejavu-core fonts-liberation
+          python3 -m venv "$RUNNER_TEMP/nxw-venv"
+          "$RUNNER_TEMP/nxw-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/nxw-venv/bin/python" -m pip install \
+            lz4 capstone fonttools pillow unicorn "backports.zstd; python_version < '3.14'"
+          echo "$RUNNER_TEMP/nxw-venv/bin" >> "$GITHUB_PATH"
+          df -h
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Set up Apple iOS SDK and Metal tools (via Wine)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="$RUNNER_TEMP/nxw-tools"
+          DOWNLOADS_DIR="$RUNNER_TEMP/nxw-downloads"
+          SDK_OUT="$GITHUB_WORKSPACE/win/sdk/out"
+          BIN_WRAP="$TOOLS_DIR/bin"
+          mkdir -p "$TOOLS_DIR" "$DOWNLOADS_DIR" "$SDK_OUT" "$BIN_WRAP"
+
+          gh release download Tools --repo WavyKisuke/Ports \
+            --pattern "Metal_Developer_Tools6.2Windows.exe" \
+            --pattern "Xcode_27.3.xip" \
+            --dir "$DOWNLOADS_DIR"
+
+          METAL_INSTALLER="$DOWNLOADS_DIR/Metal_Developer_Tools6.2Windows.exe"
+          XIP_FILE="$DOWNLOADS_DIR/Xcode_27.3.xip"
+          if [ ! -s "$METAL_INSTALLER" ] || [ ! -s "$XIP_FILE" ]; then
+            echo "::error::The Tools release is missing the required Metal installer or Xcode XIP."
+            exit 1
+          fi
+
+          METAL_OUT="$TOOLS_DIR/metal-package"
+          mkdir -p "$METAL_OUT"
+          7z x "$METAL_INSTALLER" "-o$METAL_OUT" -y
+
+          METAL_EXE=$(find "$METAL_OUT" -type f -name "metal.exe" -print -quit)
+          METALLIB_EXE=$(find "$METAL_OUT" -type f -name "metallib.exe" -print -quit)
+          if [ -z "$METAL_EXE" ] || [ -z "$METALLIB_EXE" ]; then
+            echo "::error::Could not unpack metal.exe and metallib.exe from Metal Developer Tools."
+            exit 1
+          fi
+
+          export WINEPREFIX="$TOOLS_DIR/wineprefix"
+          wine wineboot --init
+          wineserver -p || true   # keep the server (and prefix state) alive between the thousands of metal.exe launches
+          echo "WINEPREFIX=$WINEPREFIX" >> "$GITHUB_ENV"
+
+          cat > "$BIN_WRAP/metal" <<EOF
+          #!/usr/bin/env bash
+          exec wine "$METAL_EXE" "\$@"
+          EOF
+          cat > "$BIN_WRAP/metallib" <<EOF
+          #!/usr/bin/env bash
+          exec wine "$METALLIB_EXE" "\$@"
+          EOF
+          chmod +x "$BIN_WRAP/metal" "$BIN_WRAP/metallib"
+          echo "$BIN_WRAP" >> "$GITHUB_PATH"
+
+          # SPIRV-Cross from the pinned upstream commit (own_compilers.py SPIRV_COMMIT), as on Windows: the apt package is unpinned and
+          # the chain lock hashes the shipped Mac binary, so the source is pinned and --allow-other-spirv-cross lets that build through
+          SPIRV_COMMIT="41c2648c7d1d45b9c97922af2f6ad75e26802c29"
+          git clone --filter=blob:none --no-checkout https://github.com/KhronosGroup/SPIRV-Cross.git "$TOOLS_DIR/SPIRV-Cross"
+          git -C "$TOOLS_DIR/SPIRV-Cross" fetch --depth 1 origin "$SPIRV_COMMIT"
+          git -C "$TOOLS_DIR/SPIRV-Cross" checkout --detach FETCH_HEAD
+          test "$(git -C "$TOOLS_DIR/SPIRV-Cross" rev-parse HEAD)" = "$SPIRV_COMMIT"
+          SOURCE_DATE_EPOCH=$(git -C "$TOOLS_DIR/SPIRV-Cross" log -1 --format=%ct) \
+            cmake -S "$TOOLS_DIR/SPIRV-Cross" -B "$TOOLS_DIR/SPIRV-Cross/build" -DCMAKE_BUILD_TYPE=Release \
+            -DSPIRV_CROSS_CLI=ON -DSPIRV_CROSS_ENABLE_TESTS=OFF -DSPIRV_CROSS_SKIP_INSTALL=ON
+          cmake --build "$TOOLS_DIR/SPIRV-Cross/build" --target spirv-cross -j"$(nproc)"
+          cp "$TOOLS_DIR/SPIRV-Cross/build/spirv-cross" "$BIN_WRAP/spirv-cross"
+          echo "spirv-cross pinned commit $SPIRV_COMMIT :"
+          "$BIN_WRAP/spirv-cross" --revision
+          echo "DM_SPIRV_CROSS_COMMIT=$SPIRV_COMMIT" >> "$GITHUB_ENV"
+
+          python3 win/sdk/extract_xip.py "$XIP_FILE" "$SDK_OUT"
+          IOS_SDK=$(find "$SDK_OUT" -maxdepth 1 -type d -name "iPhoneOS*.sdk" | sort -r | head -n 1)
+          if [ -z "$IOS_SDK" ]; then
+            echo "::error::Xcode extraction did not produce an iPhoneOS*.sdk folder."
+            exit 1
+          fi
+          echo "IOS_SDK=$IOS_SDK" >> "$GITHUB_ENV"
+
+          # win/build_ipa_windows.py (the Linux driver route) finds the Metal
+          # tools and SDK through win/toolchain.json / NXW_* settings
+          METAL_ROOT="$(dirname "$(dirname "$METAL_EXE")")"
+          python3 - "$METAL_ROOT" "$IOS_SDK" "$WINEPREFIX" "$BIN_WRAP" <<'PYEOF'
+          import json, sys
+          cfg = {"metal_tools": sys.argv[1], "ios_sdk": sys.argv[2], "spirv_cross_dir": sys.argv[4],
+                 "wineprefix": sys.argv[3], "bundle_prefix": "org.nxnativewindows"}
+          open("win/toolchain.json", "w", encoding="utf-8").write(json.dumps(cfg))
+          print("win/toolchain.json:", cfg)
+          PYEOF
+          python3 win/doctor.py || true
+
+          rm -f "$XIP_FILE" "$METAL_INSTALLER"
+          df -h
+
+      - name: Download and stage prepared game build
+        shell: bash
+        env:
+          PREPARED_URL: ${{ inputs.prepared_build_url }}
+        run: |
+          set -euo pipefail
+          DOWNLOAD_DIR="$RUNNER_TEMP/prepared"
+          STAGE_DIR="$DOWNLOAD_DIR/stage"
+          mkdir -p "$DOWNLOAD_DIR" "$STAGE_DIR"
+
+          ARCHIVE="$DOWNLOAD_DIR/Universal-Game-build.tar.zst"
+          KIND="tar.zst"
+          if [ -n "${PREPARED_URL:-}" ]; then
+            # Direct link (or Drive share link): one archive file, kind
+            # sniffed from magic bytes; the URL itself is never logged.
+            ARCHIVE="$DOWNLOAD_DIR/prepared-archive"
+            python3 win/download_prepared.py --out "$ARCHIVE" --github-env "$GITHUB_ENV"
+            KIND=$(grep '^PREPARED_ARCHIVE_KIND=' "$GITHUB_ENV" | tail -n 1 | cut -d= -f2)
+          else
+            gh release download "$PREPARED_TAG" --repo WavyKisuke/Ports \
+              --pattern "Universal-Game-build.tar.zst.part-*" \
+              --dir "$DOWNLOAD_DIR"
+
+            shopt -s nullglob
+            PARTS=("$DOWNLOAD_DIR"/Universal-Game-build.tar.zst.part-*)
+            if [ "${#PARTS[@]}" -eq 0 ]; then
+              echo "::error::No Universal-Game-build.tar.zst.part-* files found in release $PREPARED_TAG."
+              exit 1
+            fi
+            printf '%s\n' "${PARTS[@]}" | sort -V | while IFS= read -r part; do cat "$part"; done > "$ARCHIVE"
+            rm -f "${PARTS[@]}"
+          fi
+
+          case "$KIND" in
+            tar.zst)
+              zstd -t "$ARCHIVE"
+              zstd -d -c "$ARCHIVE" | tar -xf - -C "$STAGE_DIR"
+              ;;
+            tar) tar -xf "$ARCHIVE" -C "$STAGE_DIR" ;;
+            tar.gz) tar -xzf "$ARCHIVE" -C "$STAGE_DIR" ;;
+            zip) 7z x "$ARCHIVE" "-o$STAGE_DIR" -y ;;
+            *) echo "::error::Unsupported prepared archive kind: $KIND"; exit 1 ;;
+          esac
+          rm -f "$ARCHIVE"
+
+          MARKER=""
+          PROFILE="$GITHUB_WORKSPACE/dm/games/$TITLE_ID/game.tsv"
+          if [ -f "$PROFILE" ]; then
+            MARKER=$(awk -F '\t' '$1 == "romfs_marker" { print $2; exit }' "$PROFILE")
+          fi
+          python3 win/stage_extracted.py --stage "$STAGE_DIR" --title-id "$TITLE_ID" \
+            --package-version "$PACKAGE_VERSION" --marker "$MARKER" --github-env "$GITHUB_ENV"
+          df -h
+
+      # Compiled-shader cache: <title>_build/shader/{cache,ios} holds the
+      # dmsh CAS, the Mac b-<chain> stamp and the iOS libraries + reuse key,
+      # so a rebuild with unchanged chain/profile inputs skips the shader
+      # compile entirely (60k shaders, ~80 min for Guilty Gear) and a
+      # changed chain still hits per-shader. shader/pkg (the split output,
+      # regenerated in minutes) is deliberately not cached. Restored after
+      # staging so the prepared archive cannot overwrite it. Note the
+      # repo-wide Actions cache limit is 10 GB total with LRU eviction;
+      # if this cache grows past that, saves start failing/evicting.
+      # The other OS's cache is a restore fallback: both jobs run the same
+      # metal.exe/metallib.exe and SDK, and every cached library is keyed by
+      # compiler identity + MSL (dmsh_mtlcache) and the CAS fingerprint, so a
+      # cross-OS entry that does not match simply misses and recompiles.
+      - name: Restore compiled shader cache
+        id: shader-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/prepared/stage/*_build/shader/cache
+            ${{ runner.temp }}/prepared/stage/*_build/shader/ios
+          key: shader-${{ runner.os }}-${{ inputs.title_id }}-${{ inputs.package_version }}-${{ hashFiles('dm/gfx/tools/dmsh_*.py', 'dm/gfx/tools/dmsh_chain.lock', 'dm/gfx/tools/own_compilers.py', 'dm/ios/tools/ios_metal.py', 'dm/gfx/nvn/dmsh_chain.h') }}
+          restore-keys: |
+            shader-${{ runner.os }}-${{ inputs.title_id }}-${{ inputs.package_version }}-
+            shader-Windows-${{ inputs.title_id }}-${{ inputs.package_version }}-
+
+      - name: Download shader shards
+        if: inputs.shards != '1'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shader-shard-Linux-*
+          path: ${{ runner.temp }}/shard-artifacts
+
+      - name: Merge shader shards
+        if: inputs.shards != '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 win/merge_shader_shards.py "$RUNNER_TEMP/prepared/stage/${TITLE_ID}_build/shader" "$RUNNER_TEMP"/shard-artifacts/*/
 
       - name: Write prod.keys
         shell: bash
