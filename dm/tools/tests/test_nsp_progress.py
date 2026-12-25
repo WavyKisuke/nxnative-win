@@ -112,5 +112,19 @@ class HumanModes(unittest.TestCase):
             self.assertEqual('\r' in text, mode == 'bar')
             self.assertEqual(ticker is None, mode == 'off')
 
+class ShaderWatchLinux(unittest.TestCase):
+    def test_no_st_birthtime(self):   # Linux stat has no st_birthtime: progress must fall back to st_mtime, not freeze at 0%
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td); out, tmp = td / 'ios', td / 'work'; out.mkdir(); tmp.mkdir()
+            table = td / 'shader_map.tsv'
+            table.write_text('a.bin\tx\ty\tkey1\tz\nb.bin\tx\ty\tkey2\tz\n')
+            g = mock.Mock(); g.table.side_effect = lambda name: table if name == 'shader_map.tsv' else td / 'absent.tsv'
+            watch = nsp.ShaderWatch(g, out, tmp)
+            self.assertEqual(watch()['done'], 0)
+            work = tmp / 'dmsh_test'; work.mkdir(); (work / 'key1.bin').write_bytes(b'x')
+            r = watch()
+            self.assertEqual((r['step'], r['done'], r['total']), ('cache check', 1, 2))
+
+
 if __name__ == '__main__':
     unittest.main()
