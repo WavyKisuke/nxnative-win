@@ -156,6 +156,7 @@ def header(g):
          f'#define DM_GAME_MEM_MAP_LIMIT {int(mml == "on")}',
          f'#define DM_GAME_STDALLOC_CAP {int(g.get("stdalloc_cap", "0"), 0):#x}ull',   # StandardAllocator's address space with virtual address memory (hle_svc.c); 0 = what the alias region has room for
          f'#define DM_GAME_REGION_CAP {int(g.get("region_cap", "0"), 0)}',   # cap an nn::os::AllocateAddressRegion request larger than the alias region to the room in it (hle_svc.c region_ask; Guilty Gear Strive)
+         f'#define DM_GAME_UE_MALLOC_CUT {int(g.get("ue_malloc_cut", "0"), 0)}',   # FMallocBinned3 constructor cut by the rewriter's finder (dm/tools/ue_malloc.py); host allocator in hle_uemalloc.c (Guilty Gear Strive)
          f'#define DM_GAME_DISPLAY_VERSIONS {vers}',
          f'#define DM_GAME_PRESENT_DISPLAY {int(pi == "display")}',
          f'#define DM_GAME_CORE_PREEMPT {int(cp == "on")}',
