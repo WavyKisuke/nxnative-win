@@ -242,13 +242,33 @@ jobs:
           python win/build_ipa_windows.py "$env:GAME_INPUT" -k "$env:PROD_KEYS_PATH" --package "$env:PACKAGE_VERSION" --platform ios --gpu none --allow-other-metal --allow-other-spirv-cross --romfs separate --keep-extracted --out (Join-Path $out "Guilty-Gear-Strive-USA.ipa")
           if (-not (Test-Path (Join-Path $out "Guilty-Gear-Strive-USA.ipa"))) { throw "IPA builder finished without producing the expected IPA." }
 
+      # Collect RomFS even if the build failed before its copy step, so
+      # the .img uploads whenever staging produced one. Never fails.
+      - name: Collect RomFS image for upload
+        if: always()
+        shell: pwsh
+        run: |
+          try {
+            $out = Join-Path $env:RUNNER_TEMP "output"
+            New-Item -ItemType Directory -Force -Path $out | Out-Null
+            $dest = Join-Path $out "Guilty-Gear-Strive-USA-RomFS.img"
+            if (Test-Path $dest) { Write-Host "RomFS already in output."; exit 0 }
+            if (-not $env:GAME_BUILD -or -not (Test-Path $env:GAME_BUILD)) { Write-Host "No staged build; no RomFS to collect."; exit 0 }
+            $exact = Join-Path $env:GAME_BUILD "extract/$env:PACKAGE_VERSION/RomFS.img"
+            $romfs = if (Test-Path $exact) { Get-Item $exact } else { Get-ChildItem $env:GAME_BUILD -Filter "RomFS.img" -File -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 }
+            if ($romfs) { Copy-Item $romfs.FullName $dest; Write-Host "Collected RomFS image for upload." } else { Write-Host "No RomFS.img found to collect." }
+          } catch { Write-Host "RomFS collect skipped: $_" }
+          exit 0
+
       - name: Upload IPA and diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Guilty-Gear-Strive-USA-Windows
           path: |
-            ${{ runner.temp }}/output/Guilty-Gear-Strive-USA.ipa
-            ${{ runner.temp }}/prepared/stage/**/logs/**
-          if-no-files-found: warn
+            ${{ runner.temp }}/output/*.ipa
+            ${{ runner.temp }}/output/*.img
+            ${{ runner.temp }}/prepared/stage/*_build/logs/*.log
+          if-no-files-found: ignore
+          compression-level: 0
           retention-days: 30

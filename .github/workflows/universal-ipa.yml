@@ -1,8 +1,11 @@
 name: Universal IPA Builder (Windows + Linux)
 
-# One workflow for any prepared game in WavyKisuke/Ports.
-# The prepared release must contain Universal-Game-build.tar.zst.part-*
-# archives holding <title_id>_build in one of three layouts, detected
+# One workflow for any prepared game, from WavyKisuke/Ports or a direct
+# link. Give exactly one of prepared_build_tag (a Ports release holding
+# Universal-Game-build.tar.zst.part-* parts) or prepared_build_url (one
+# https link to a single .tar.zst/.tar/.tar.gz/.zip archive; a Google
+# Drive share link works too, see win/download_prepared.py). Either way
+# the archive holds <title_id>_build in one of three layouts, detected
 # by win/stage_extracted.py after untarring:
 #   existing-extract  _build/extract/<version>/{ExeFS/, RomFS.img}
 #   packages          the original game packages (.nsp/.xci/.nsz/.xcz),
@@ -16,7 +19,8 @@ name: Universal IPA Builder (Windows + Linux)
 # dm/games. Package layout uses the normal NSP path.
 #
 # Required repository secrets:
-#   PORTS_TOKEN  read access to WavyKisuke/Ports
+#   PORTS_TOKEN  read access to WavyKisuke/Ports (prepared release and
+#                the Apple tools release; still needed with a direct link)
 #   PROD_KEYS    contents of your own prod.keys (package layout only)
 
 on:
@@ -32,9 +36,15 @@ on:
           - linux
           - both
       prepared_build_tag:
-        description: "Prepared game release tag in WavyKisuke/Ports"
-        required: true
+        description: "Prepared game release tag in WavyKisuke/Ports (or use prepared_build_url)"
+        required: false
         type: string
+        default: ""
+      prepared_build_url:
+        description: "Direct https link to one prepared archive (.tar.zst/.tar/.tar.gz/.zip) or Google Drive share link (or use prepared_build_tag)"
+        required: false
+        type: string
+        default: ""
       title_id:
         description: "Game title ID (16 hex characters)"
         required: true
@@ -92,13 +102,28 @@ jobs:
 
       - name: Validate inputs and required secrets
         shell: pwsh
+        env:
+          PREPARED_URL: ${{ inputs.prepared_build_url }}
         run: |
+          # The link may carry a download token in its query: mask it
+          # before anything can echo it, and never print it ourselves.
+          # (It still shows in the run's dispatch inputs, so prefer a
+          # public or short-lived link over a long-lived token.)
+          if ($env:PREPARED_URL) {
+            Write-Host "::add-mask::$env:PREPARED_URL"
+            $q = ($env:PREPARED_URL -split '\?', 2)[1]
+            if ($q) { Write-Host "::add-mask::$q" }
+          }
           if ($env:TITLE_ID -notmatch '^[0-9A-Fa-f]{16}$') { throw "title_id must be 16 hex characters." }
           "TITLE_ID=$($env:TITLE_ID.ToUpperInvariant())" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           if ($env:PACKAGE_VERSION -notmatch '^v[0-9]+$') { throw "package_version must look like v0 or v524288." }
           if ($env:OUTPUT_NAME -notmatch '^[A-Za-z0-9._-]+$') { throw "output_name may only contain letters, numbers, dot, dash and underscore." }
-          if ($env:PREPARED_TAG -notmatch '^[A-Za-z0-9._-]+$') { throw "prepared_build_tag contains unsupported characters." }
-          if (-not $env:GH_TOKEN) { throw "Missing PORTS_TOKEN secret with read access to WavyKisuke/Ports." }
+          if ([bool]$env:PREPARED_TAG -eq [bool]$env:PREPARED_URL) { throw "Give exactly one of prepared_build_tag (Ports release) or prepared_build_url (direct link)." }
+          if ($env:PREPARED_TAG -and $env:PREPARED_TAG -notmatch '^[A-Za-z0-9._-]+$') { throw "prepared_build_tag contains unsupported characters." }
+          if ($env:PREPARED_URL -and ($env:PREPARED_URL -notmatch '^https://[^/@\s]+(/[^\s]*)?$')) { throw "prepared_build_url must be an https link without embedded credentials." }
+          # PORTS_TOKEN is still required with a direct link: the Apple
+          # tools (Metal tools + Xcode) come from the Ports Tools release.
+          if (-not $env:GH_TOKEN) { throw "Missing PORTS_TOKEN secret with read access to WavyKisuke/Ports (needed for the Apple tools release)." }
           if (-not $env:PROD_KEYS_CONTENT) { Write-Host "::warning::No PROD_KEYS secret: extracted layouts build without it, a package-layout archive will fail at staging." }
 
       - name: Free Windows runner disk space
@@ -204,20 +229,48 @@ jobs:
 
       - name: Download and stage prepared game build
         shell: pwsh
+        env:
+          PREPARED_URL: ${{ inputs.prepared_build_url }}
         run: |
           $download = Join-Path $env:RUNNER_TEMP "prepared"
           $stageDir = Join-Path $download "stage"
           New-Item -ItemType Directory -Force -Path $download,$stageDir | Out-Null
-          gh release download "$env:PREPARED_TAG" --repo WavyKisuke/Ports --pattern "Universal-Game-build.tar.zst.part-*" --dir $download
-          $parts = Get-ChildItem $download -Filter "Universal-Game-build.tar.zst.part-*" | Sort-Object Name
-          if ($parts.Count -lt 1) { throw "No prepared archive parts were found in Ports release $env:PREPARED_TAG." }
           $archive = Join-Path $download "Universal-Game-build.tar.zst"
-          $out = [System.IO.File]::Create($archive)
-          try { foreach ($part in $parts) { $s = [System.IO.File]::OpenRead($part.FullName); try { $s.CopyTo($out) } finally { $s.Dispose() } } }
-          finally { $out.Dispose() }
-          zstd -t $archive
-          zstd -d -f $archive -o (Join-Path $download "Universal-Game-build.tar")
-          7z x (Join-Path $download "Universal-Game-build.tar") "-o$stageDir" -y | Out-Host
+          $kind = "tar.zst"
+          if ($env:PREPARED_URL) {
+            # Direct link (or Drive share link): one archive file, kind
+            # sniffed from magic bytes; the URL itself is never logged.
+            $archive = Join-Path $download "prepared-archive"
+            python win/download_prepared.py --out $archive --github-env $env:GITHUB_ENV
+            if ($LASTEXITCODE -ne 0) { throw "Downloading the prepared archive from the direct link failed (see [download] lines above)." }
+            $envFile = Get-Content $env:GITHUB_ENV
+            $kind = (($envFile | Where-Object { $_ -match '^PREPARED_ARCHIVE_KIND=' } | Select-Object -Last 1) -split '=', 2)[1]
+          } else {
+            gh release download "$env:PREPARED_TAG" --repo WavyKisuke/Ports --pattern "Universal-Game-build.tar.zst.part-*" --dir $download
+            $parts = Get-ChildItem $download -Filter "Universal-Game-build.tar.zst.part-*" | Sort-Object Name
+            if ($parts.Count -lt 1) { throw "No prepared archive parts were found in Ports release $env:PREPARED_TAG." }
+            $out = [System.IO.File]::Create($archive)
+            try { foreach ($part in $parts) { $s = [System.IO.File]::OpenRead($part.FullName); try { $s.CopyTo($out) } finally { $s.Dispose() } } }
+            finally { $out.Dispose() }
+          }
+          if ($kind -eq "tar.zst") {
+            zstd -t $archive
+            zstd -d -f $archive -o (Join-Path $download "Universal-Game-build.tar")
+            7z x (Join-Path $download "Universal-Game-build.tar") "-o$stageDir" -y | Out-Host
+          } elseif ($kind -eq "tar.gz") {
+            # 7z names the inner .tar by stripping .gz, so give it one
+            $gz = "$archive.tar.gz"
+            Move-Item -LiteralPath $archive -Destination $gz -Force
+            $archive = $gz
+            7z x $archive "-o$download" -y | Out-Host
+            $innerTar = Get-ChildItem $download -Filter "*.tar" | Select-Object -First 1
+            if (-not $innerTar) { throw "The .tar.gz archive did not contain a .tar." }
+            7z x $innerTar.FullName "-o$stageDir" -y | Out-Host
+          } else {
+            # tar or zip
+            7z x $archive "-o$stageDir" -y | Out-Host
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Extracting the prepared archive ($kind) failed." }
 
           $marker = ""
           $profile = Join-Path $env:GITHUB_WORKSPACE "dm/games/$env:TITLE_ID/game.tsv"
@@ -228,8 +281,29 @@ jobs:
           python win/stage_extracted.py --stage $stageDir --title-id "$env:TITLE_ID" --package-version "$env:PACKAGE_VERSION" --marker "$marker" --github-env "$env:GITHUB_ENV"
           if ($LASTEXITCODE -ne 0) { throw "Staging the prepared archive failed (see [stage] lines above)." }
 
-          Remove-Item -LiteralPath $archive, (Join-Path $download "Universal-Game-build.tar") -Force
+          Remove-Item -LiteralPath $archive, (Join-Path $download "Universal-Game-build.tar") -Force -ErrorAction SilentlyContinue
+          Get-ChildItem $download -Filter "*.tar" | Remove-Item -Force -ErrorAction SilentlyContinue
           Get-PSDrive -Name C | Format-List
+
+      # Compiled-shader cache: <title>_build/shader/{cache,ios} holds the
+      # dmsh CAS, the Mac b-<chain> stamp and the iOS libraries + reuse key,
+      # so a rebuild with unchanged chain/profile inputs skips the shader
+      # compile entirely (60k shaders, ~80 min for Guilty Gear) and a
+      # changed chain still hits per-shader. shader/pkg (the split output,
+      # regenerated in minutes) is deliberately not cached. Restored after
+      # staging so the prepared archive cannot overwrite it. Note the
+      # repo-wide Actions cache limit is 10 GB total with LRU eviction;
+      # if this cache grows past that, saves start failing/evicting.
+      - name: Restore compiled shader cache
+        id: shader-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/prepared/stage/*_build/shader/cache
+            ${{ runner.temp }}/prepared/stage/*_build/shader/ios
+          key: shader-${{ runner.os }}-${{ inputs.title_id }}-${{ inputs.package_version }}-${{ hashFiles('dm/gfx/tools/dmsh_*.py', 'dm/gfx/tools/dmsh_chain.lock', 'dm/gfx/tools/own_compilers.py', 'dm/ios/tools/ios_metal.py', 'dm/gfx/nvn/dmsh_chain.h') }}
+          restore-keys: |
+            shader-${{ runner.os }}-${{ inputs.title_id }}-${{ inputs.package_version }}-
 
       - name: Write prod.keys
         shell: pwsh
@@ -268,18 +342,63 @@ jobs:
           }
           Get-ChildItem $out | Select-Object Name,Length | Format-Table -AutoSize
 
-      - name: Upload IPA and diagnostics
+      # Save even when the build failed after compiling some shaders: the
+      # CAS publishes per shader, so partial progress is reusable. Skipped
+      # on an exact key hit (nothing new to store).
+      - name: Save compiled shader cache
+        if: always() && steps.shader-cache.outcome == 'success' && steps.shader-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/prepared/stage/*_build/shader/cache
+            ${{ runner.temp }}/prepared/stage/*_build/shader/ios
+          key: ${{ steps.shader-cache.outputs.cache-primary-key }}
+
+      # Collect RomFS even if the build failed before its copy step, so
+      # the .img uploads whenever staging produced one. Never fails.
+      - name: Collect RomFS image for upload
+        if: always()
+        shell: pwsh
+        run: |
+          try {
+            if ($env:OUTPUT_MODE -eq "ipa-only") { Write-Host "ipa-only: skipping RomFS collect."; exit 0 }
+            $out = Join-Path $env:RUNNER_TEMP "output"
+            New-Item -ItemType Directory -Force -Path $out | Out-Null
+            $dest = Join-Path $out "$env:OUTPUT_NAME-RomFS.img"
+            if (Test-Path $dest) { Write-Host "RomFS already in output."; exit 0 }
+            if (-not $env:GAME_BUILD -or -not (Test-Path $env:GAME_BUILD)) { Write-Host "No staged build; no RomFS to collect."; exit 0 }
+            $exact = Join-Path $env:GAME_BUILD "extract/$env:PACKAGE_VERSION/RomFS.img"
+            $romfs = if (Test-Path $exact) { Get-Item $exact } else { Get-ChildItem $env:GAME_BUILD -Filter "RomFS.img" -File -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 }
+            if ($romfs) { Copy-Item $romfs.FullName $dest; Write-Host "Collected RomFS image for upload." } else { Write-Host "No RomFS.img found to collect." }
+          } catch { Write-Host "RomFS collect skipped: $_" }
+          exit 0
+
+      # Two uploads, no recursive glob over the stage tree: **/logs/** made
+      # upload-artifact walk the 60k-file shader/ios tree and die with
+      # "Maximum call stack size exceeded" (run #9). The IPA/RomFS are
+      # already compressed, so store them (compression-level 0).
+      - name: Upload IPA and RomFS
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.output_name }}-Windows
           path: |
-            ${{ runner.temp }}/output/
-            ${{ runner.temp }}/prepared/stage/**/logs/**
-            ${{ runner.temp }}/prepared/stage/*_build/profile/**
-            ${{ runner.temp }}/prepared/stage/*_build/logs/shader_split.log
-            ${{ runner.temp }}/prepared/stage/*_build/logs/dmsh_build.log
-          if-no-files-found: warn
+            ${{ runner.temp }}/output/*.ipa
+            ${{ runner.temp }}/output/*.img
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 30
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.output_name }}-Windows-diagnostics
+          path: |
+            ${{ runner.temp }}/prepared/stage/*_build/logs/*.log
+            ${{ runner.temp }}/prepared/stage/*_build/profile/*/*.tsv
+            ${{ runner.temp }}/prepared/stage/*_build/profile/*/*.md
+          if-no-files-found: ignore
           retention-days: 30
 
   build-linux:
@@ -307,15 +426,36 @@ jobs:
 
       - name: Validate inputs, required secrets and runner disk
         shell: bash
+        env:
+          PREPARED_URL: ${{ inputs.prepared_build_url }}
         run: |
           set -euo pipefail
+          # The link may carry a download token in its query: mask it
+          # before anything can echo it, and never print it ourselves.
+          # (It still shows in the run's dispatch inputs, so prefer a
+          # public or short-lived link over a long-lived token.)
+          if [ -n "${PREPARED_URL:-}" ]; then
+            echo "::add-mask::$PREPARED_URL"
+            case "$PREPARED_URL" in *\?*) echo "::add-mask::${PREPARED_URL#*\?}" ;; esac
+          fi
           [[ "$TITLE_ID" =~ ^[0-9A-Fa-f]{16}$ ]] || { echo "::error::title_id must be 16 hex characters."; exit 1; }
           echo "TITLE_ID=${TITLE_ID^^}" >> "$GITHUB_ENV"
           [[ "$PACKAGE_VERSION" =~ ^v[0-9]+$ ]] || { echo "::error::package_version must look like v0 or v524288."; exit 1; }
           [[ "$OUTPUT_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::output_name may only contain letters, numbers, dot, dash and underscore."; exit 1; }
-          [[ "$PREPARED_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::prepared_build_tag contains unsupported characters."; exit 1; }
+          if { [ -n "$PREPARED_TAG" ] && [ -n "${PREPARED_URL:-}" ]; } || { [ -z "$PREPARED_TAG" ] && [ -z "${PREPARED_URL:-}" ]; }; then
+            echo "::error::Give exactly one of prepared_build_tag (Ports release) or prepared_build_url (direct link)."
+            exit 1
+          fi
+          if [ -n "$PREPARED_TAG" ]; then
+            [[ "$PREPARED_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::prepared_build_tag contains unsupported characters."; exit 1; }
+          fi
+          if [ -n "${PREPARED_URL:-}" ]; then
+            [[ "$PREPARED_URL" =~ ^https://[^/@[:space:]]+(/[^[:space:]]*)?$ ]] || { echo "::error::prepared_build_url must be an https link without embedded credentials."; exit 1; }
+          fi
+          # PORTS_TOKEN is still required with a direct link: the Apple
+          # tools (Metal tools + Xcode) come from the Ports Tools release.
           if [ -z "${GH_TOKEN:-}" ]; then
-            echo "::error::Missing PORTS_TOKEN secret with read access to WavyKisuke/Ports."
+            echo "::error::Missing PORTS_TOKEN secret with read access to WavyKisuke/Ports (needed for the Apple tools release)."
             exit 1
           fi
           if [ -z "${PROD_KEYS_CONTENT:-}" ]; then
@@ -439,28 +579,47 @@ jobs:
 
       - name: Download and stage prepared game build
         shell: bash
+        env:
+          PREPARED_URL: ${{ inputs.prepared_build_url }}
         run: |
           set -euo pipefail
           DOWNLOAD_DIR="$RUNNER_TEMP/prepared"
           STAGE_DIR="$DOWNLOAD_DIR/stage"
           mkdir -p "$DOWNLOAD_DIR" "$STAGE_DIR"
 
-          gh release download "$PREPARED_TAG" --repo WavyKisuke/Ports \
-            --pattern "Universal-Game-build.tar.zst.part-*" \
-            --dir "$DOWNLOAD_DIR"
-
-          shopt -s nullglob
-          PARTS=("$DOWNLOAD_DIR"/Universal-Game-build.tar.zst.part-*)
-          if [ "${#PARTS[@]}" -eq 0 ]; then
-            echo "::error::No Universal-Game-build.tar.zst.part-* files found in release $PREPARED_TAG."
-            exit 1
-          fi
-          printf '%s\n' "${PARTS[@]}" | sort -V | while IFS= read -r part; do cat "$part"; done > "$DOWNLOAD_DIR/Universal-Game-build.tar.zst"
-          rm -f "${PARTS[@]}"
-
           ARCHIVE="$DOWNLOAD_DIR/Universal-Game-build.tar.zst"
-          zstd -t "$ARCHIVE"
-          zstd -d -c "$ARCHIVE" | tar -xf - -C "$STAGE_DIR"
+          KIND="tar.zst"
+          if [ -n "${PREPARED_URL:-}" ]; then
+            # Direct link (or Drive share link): one archive file, kind
+            # sniffed from magic bytes; the URL itself is never logged.
+            ARCHIVE="$DOWNLOAD_DIR/prepared-archive"
+            python3 win/download_prepared.py --out "$ARCHIVE" --github-env "$GITHUB_ENV"
+            KIND=$(grep '^PREPARED_ARCHIVE_KIND=' "$GITHUB_ENV" | tail -n 1 | cut -d= -f2)
+          else
+            gh release download "$PREPARED_TAG" --repo WavyKisuke/Ports \
+              --pattern "Universal-Game-build.tar.zst.part-*" \
+              --dir "$DOWNLOAD_DIR"
+
+            shopt -s nullglob
+            PARTS=("$DOWNLOAD_DIR"/Universal-Game-build.tar.zst.part-*)
+            if [ "${#PARTS[@]}" -eq 0 ]; then
+              echo "::error::No Universal-Game-build.tar.zst.part-* files found in release $PREPARED_TAG."
+              exit 1
+            fi
+            printf '%s\n' "${PARTS[@]}" | sort -V | while IFS= read -r part; do cat "$part"; done > "$ARCHIVE"
+            rm -f "${PARTS[@]}"
+          fi
+
+          case "$KIND" in
+            tar.zst)
+              zstd -t "$ARCHIVE"
+              zstd -d -c "$ARCHIVE" | tar -xf - -C "$STAGE_DIR"
+              ;;
+            tar) tar -xf "$ARCHIVE" -C "$STAGE_DIR" ;;
+            tar.gz) tar -xzf "$ARCHIVE" -C "$STAGE_DIR" ;;
+            zip) 7z x "$ARCHIVE" "-o$STAGE_DIR" -y ;;
+            *) echo "::error::Unsupported prepared archive kind: $KIND"; exit 1 ;;
+          esac
           rm -f "$ARCHIVE"
 
           MARKER=""
@@ -471,6 +630,26 @@ jobs:
           python3 win/stage_extracted.py --stage "$STAGE_DIR" --title-id "$TITLE_ID" \
             --package-version "$PACKAGE_VERSION" --marker "$MARKER" --github-env "$GITHUB_ENV"
           df -h
+
+      # Compiled-shader cache: <title>_build/shader/{cache,ios} holds the
+      # dmsh CAS, the Mac b-<chain> stamp and the iOS libraries + reuse key,
+      # so a rebuild with unchanged chain/profile inputs skips the shader
+      # compile entirely (60k shaders, ~80 min for Guilty Gear) and a
+      # changed chain still hits per-shader. shader/pkg (the split output,
+      # regenerated in minutes) is deliberately not cached. Restored after
+      # staging so the prepared archive cannot overwrite it. Note the
+      # repo-wide Actions cache limit is 10 GB total with LRU eviction;
+      # if this cache grows past that, saves start failing/evicting.
+      - name: Restore compiled shader cache
+        id: shader-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/prepared/stage/*_build/shader/cache
+            ${{ runner.temp }}/prepared/stage/*_build/shader/ios
+          key: shader-${{ runner.os }}-${{ inputs.title_id }}-${{ inputs.package_version }}-${{ hashFiles('dm/gfx/tools/dmsh_*.py', 'dm/gfx/tools/dmsh_chain.lock', 'dm/gfx/tools/own_compilers.py', 'dm/ios/tools/ios_metal.py', 'dm/gfx/nvn/dmsh_chain.h') }}
+          restore-keys: |
+            shader-${{ runner.os }}-${{ inputs.title_id }}-${{ inputs.package_version }}-
 
       - name: Write prod.keys
         shell: bash
@@ -549,16 +728,58 @@ jobs:
           fi
           ls -lh "$OUT_DIR"
 
-      - name: Upload IPA and diagnostics
+      # Save even when the build failed after compiling some shaders: the
+      # CAS publishes per shader, so partial progress is reusable. Skipped
+      # on an exact key hit (nothing new to store).
+      - name: Save compiled shader cache
+        if: always() && steps.shader-cache.outcome == 'success' && steps.shader-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/prepared/stage/*_build/shader/cache
+            ${{ runner.temp }}/prepared/stage/*_build/shader/ios
+          key: ${{ steps.shader-cache.outputs.cache-primary-key }}
+
+      # Collect RomFS even if the build failed before its copy step, so
+      # the .img uploads whenever staging produced one. Never fails.
+      - name: Collect RomFS image for upload
+        if: always()
+        shell: bash
+        run: |
+          if [ "${OUTPUT_MODE:-both}" = "ipa-only" ]; then echo "ipa-only: skipping RomFS collect."; exit 0; fi
+          OUT_DIR="$RUNNER_TEMP/output"; mkdir -p "$OUT_DIR" || exit 0
+          DEST="$OUT_DIR/${OUTPUT_NAME}-RomFS.img"
+          [ -f "$DEST" ] && { echo "RomFS already in output."; exit 0; }
+          if [ -z "${GAME_BUILD:-}" ] || [ ! -d "$GAME_BUILD" ]; then echo "No staged build; no RomFS to collect."; exit 0; fi
+          ROMFS_IMG="$GAME_BUILD/extract/$PACKAGE_VERSION/RomFS.img"
+          [ -f "$ROMFS_IMG" ] || ROMFS_IMG=$(find "$GAME_BUILD" -type f -name "RomFS.img" -print -quit 2>/dev/null || true)
+          if [ -n "${ROMFS_IMG:-}" ] && [ -f "$ROMFS_IMG" ]; then cp "$ROMFS_IMG" "$DEST" && echo "Collected RomFS image for upload." || echo "RomFS copy failed; continuing."; else echo "No RomFS.img found to collect."; fi
+          exit 0
+
+      # Two uploads, no recursive glob over the stage tree: **/logs/** made
+      # upload-artifact walk the 60k-file shader/ios tree and die with
+      # "Maximum call stack size exceeded" (run #9). The IPA/RomFS are
+      # already compressed, so store them (compression-level 0).
+      - name: Upload IPA and RomFS
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.output_name }}-Linux
           path: |
-            ${{ runner.temp }}/output/
-            ${{ runner.temp }}/prepared/stage/**/logs/**
-            ${{ runner.temp }}/prepared/stage/*_build/profile/**
-            ${{ runner.temp }}/prepared/stage/*_build/logs/shader_split.log
-            ${{ runner.temp }}/prepared/stage/*_build/logs/dmsh_build.log
-          if-no-files-found: warn
+            ${{ runner.temp }}/output/*.ipa
+            ${{ runner.temp }}/output/*.img
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 30
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.output_name }}-Linux-diagnostics
+          path: |
+            ${{ runner.temp }}/prepared/stage/*_build/logs/*.log
+            ${{ runner.temp }}/prepared/stage/*_build/profile/*/*.tsv
+            ${{ runner.temp }}/prepared/stage/*_build/profile/*/*.md
+          if-no-files-found: ignore
           retention-days: 30
