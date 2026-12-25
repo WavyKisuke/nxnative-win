@@ -192,7 +192,8 @@ static UIStackView *label_stack(NSString *title, NSString *note, BOOL locked) {
 }
 
 // Increased Memory Limit: whether the signature the app was installed with carries com.apple.developer.kernel.increased-memory-limit (true). Read from the entitlements blob in the
-// executable's own code signature, which is what iOS goes by: a signing tool for a free Apple ID (SideStore, AltStore) drops the entitlement, a paid developer account keeps it
+// executable's own code signature, which is what iOS goes by: the signing tool keeps it only when the App ID allows it (paid account, or GetMoreRam on a free one).
+// Inside LiveContainer this reads the guest executable, not the process that runs it: there the limit is LiveContainer's own App ID's, so go by Memory available
 static int increased_memory_limit(void) {
     static int v = -1;
     if (v >= 0) return v;
@@ -231,7 +232,7 @@ static int increased_memory_limit(void) {
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)sec {
     if (sec == self.resetSection) return @"Brings back all settings this game was tested with.";
     if (sec > self.resetSection && !increased_memory_limit())
-        return @"Increased Memory Limit is off: iOS gives this app less memory, and a big game can be closed when an area loads. A free Apple ID cannot turn it on (the signing app drops it); a paid developer account can. Texture memory saver (Performance) helps meanwhile.";
+        return @"Increased Memory Limit is off in this signature: iOS gives the app less memory, and a big game can be closed when an area loads. Enable it for the App ID that signs the app (GetMoreRam on a free Apple ID, then reinstall); in LiveContainer it must be on LiveContainer's own App ID, and Memory available above is the figure to trust. Texture memory saver (Performance) helps meanwhile.";
     return nil;
 }
 
