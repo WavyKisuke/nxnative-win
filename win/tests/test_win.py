@@ -241,6 +241,50 @@ class Plist(unittest.TestCase):
         plistlib.dumps(p, fmt=plistlib.FMT_BINARY)
 
 
+class SeparateRomfs(unittest.TestCase):
+    # --romfs separate sets DM_COPY_ROMFS=NO (scripts/build_ipa_from_nsp.py): build_app.py must leave the game files out of the IPA and pack
+    # romfs.id instead, as build_ipa.sh does. It packed the whole RomFS.img anyway, so the universal workflow's separate IPA was 15.8 GB
+    # with the same 15.5 GB image uploaded beside it (Guilty Gear run #16)
+    def image(self, root):
+        sys.path.insert(0, str(REPO / 'dm/tools')); import romfs_image
+        src = root / 'romfs'; (src / 'RED').mkdir(parents=True); (src / 'RED/pak.bin').write_bytes(b'game data' * 100)
+        img = root / 'RomFS.img'; romfs_image.pack(src, img)
+        return romfs_image, src, img
+
+    def test_separate_image_packs_identity_not_the_image(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); romfs_image, src, img = self.image(root); ident = root / 'out/romfs.id'
+            maps = build_app.romfs_maps('NO', img, True, ident, '0100AB401F136000', '1.08', 'v524288')
+            self.assertEqual(maps, [f'Payload/DmIOS.app/romfs.id={ident}'])
+            self.assertTrue(romfs_image.same_identity(ident.read_text(), romfs_image.identity(img)))
+            self.assertIn('title=0100AB401F136000', ident.read_text()); self.assertIn('build=v524288', ident.read_text())
+
+    def test_bundled_image_and_separate_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); _, src, img = self.image(root); ident = root / 'romfs.id'
+            self.assertEqual(build_app.romfs_maps('YES', img, True, ident, 'T', '1', 'v0'), [f'Payload/DmIOS.app/romfs.img={img}'])
+            self.assertEqual(build_app.romfs_maps('YES', src, False, ident, 'T', '1', 'v0'), [f'Payload/DmIOS.app/romfs={src}'])
+            self.assertEqual(build_app.romfs_maps('NO', src, False, ident, 'T', '1', 'v0'), [])   # a folder has no identity yet
+            self.assertFalse(ident.exists())
+
+    def test_packed_ipa_keeps_shaders_without_game_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); _, src, img = self.image(root)
+            app = root / 'DmIOS.app'; app.mkdir(); (app / 'DmIOS').write_bytes(b'exe')
+            msl = root / 'b-x'; msl.mkdir(); (msl / 'a_b.metallib').write_bytes(b'shader')
+            maps = [f'Payload/DmIOS.app={app}', f'Payload/DmIOS.app/msl/b-x={msl}']
+            maps += build_app.romfs_maps('NO', img, True, root / 'romfs.id', 'T', '1', 'v0')
+            out = root / 'out.ipa'
+            r = subprocess.run([sys.executable, str(REPO / 'dm/ios/tools/pack_ipa.py'), str(out), '--exec', 'Payload/DmIOS.app/DmIOS',
+                                '--skip', 'Payload/DmIOS.app/msl', '--skip', 'Payload/DmIOS.app/romfs', '--skip', 'Payload/DmIOS.app/romfs.img',
+                                '--skip', 'Payload/DmIOS.app/romfs.id', *maps], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            names = zipfile.ZipFile(out).namelist()
+            self.assertIn('Payload/DmIOS.app/msl/b-x/a_b.metallib', names)   # shaders stay in
+            self.assertIn('Payload/DmIOS.app/romfs.id', names)
+            self.assertFalse([n for n in names if n.endswith(('/romfs', '/romfs.img')) or '/romfs/' in n], names)
+
+
 def odc(name, mode, data=b'', ino=1):
     n = name.encode() + b'\0'
     h = b'070707' + b'%06o' % 0 + b'%06o' % ino + b'%06o' % mode + b'%06o' % 0 * 2 + b'%06o' % 1 + b'%06o' % 0 + b'%011o' % 0 + b'%06o' % len(n) + b'%011o' % len(data)
