@@ -5,7 +5,7 @@
 #   shader translator   the committed .NET DLLs in dm/gfx/tools/dmsh_xlate_bin, run with `dotnet dmsh_xlate.dll` (the Mach-O apphost next to them cannot run here)
 # On Linux the same toolchain runs with native builds of LLVM, .NET, spirv-cross and zstd; only the Metal Developer Tools for Windows stay Windows programs, run under Wine (cmd()).
 # Paths come from environment variables first, then win/toolchain.json (see win/toolchain.example.json), then well-known install locations.
-import glob, json, os, plistlib, shutil, sys
+import glob, json, os, plistlib, re, shutil, sys
 from pathlib import Path
 
 WIN = Path(__file__).resolve().parent
@@ -148,3 +148,32 @@ def std_font():
     windir = os.environ.get('WINDIR', r'C:\Windows')
     linux = ['/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', '/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf']
     return _first([os.environ.get('STD_FONT'), setting('std_font'), os.path.join(windir, 'Fonts', 'ARIALUNI.TTF'), os.path.join(windir, 'Fonts', 'arial.ttf')] + ([] if WINDOWS else linux))
+
+
+_TBD_TARGETS = re.compile(r'(targets:\s*\[)([^\]]*)(\])')
+
+def _fix_tbd_list(m):
+    entries = [e.strip() for e in m.group(2).split(',') if e.strip()]
+    fixed = []
+    for e in entries:
+        e = re.sub(r'^arm64e\.x1(-[a-z]+)$', r'arm64e\1', e)   # Xcode 27's new slice, renamed to the arm64e slice it extends
+        if e not in fixed: fixed.append(e)
+    return m.group(1) + ' ' + ', '.join(fixed) + ' ' + m.group(3)
+
+def fix_tbd_targets(sdk):
+    """Rewrite an extracted SDK's .tbd stubs so released ld64.lld can load them; returns how many files changed.
+
+    Xcode 27 lists a new arm64e.x1 slice in every stub (targets: [ arm64e-ios, arm64e.x1-ios ]); ld64.lld builds that
+    predate the name reject the whole stub as malformed / unknown architecture, so the app link fails on Foundation
+    and friends after the shaders compiled (universal workflow run #10). Renaming the slice to arm64e (and dropping
+    the duplicate where both were listed) keeps every export: the x1 slice carries the same symbols for a newer CPU,
+    and this build links arm64 against the arm64e stubs either way. Idempotent; only targets: lists are touched."""
+    changed = 0
+    for tbd in Path(sdk).rglob('*.tbd'):
+        try: text = tbd.read_text(encoding='utf-8')
+        except (OSError, UnicodeDecodeError): continue
+        if 'arm64e.x1' not in text: continue
+        fixed = _TBD_TARGETS.sub(_fix_tbd_list, text)
+        if fixed != text:
+            tbd.write_text(fixed, encoding='utf-8'); changed += 1
+    return changed

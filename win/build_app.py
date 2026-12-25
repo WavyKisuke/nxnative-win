@@ -143,6 +143,9 @@ def link(clang, sdk, objs, fws, embed_flags, out):
     target = f'arm64-apple-ios{tc.setting("ios_deployment", tc.IOS_DEPLOYMENT)}'
     args = [str(clang), '-target', target, '-isysroot', str(sdk), '-fuse-ld=lld', '-fobjc-arc', *(['-Wl,-adhoc_codesign'] if os.environ.get('NXW_ENTITLEMENTS', '1') != '0' else []), '-o', str(out), *map(str, objs),
             '-Wl,-rpath,@executable_path/Frameworks', '-lobjc', '-lz', *[x for f in fws for x in ('-framework', f)], *embed_flags]
+    try: fixed = tc.fix_tbd_targets(sdk)   # an SDK extracted before the arm64e.x1 rewrite (win/toolchain.py): released ld64.lld rejects Xcode 27's slice name
+    except OSError as e: die(f'cannot rewrite the SDK .tbd stubs for ld64.lld ({e}): re-extract the SDK with win/sdk/extract_xip.py into a writable folder')
+    if fixed: t(f'rewrote arm64e.x1 targets in {fixed} SDK .tbd stubs for ld64.lld')
     rt = compat_rt_needed(clang)
     if rt: args.append(str(rt))
     t(f'link: {len(objs)} objects, {len(fws)} frameworks (ld64.lld)')
