@@ -8,6 +8,8 @@
 import concurrent.futures as cf, lzma, os, shutil, struct, sys, time, zlib
 import xml.etree.ElementTree as ET
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import toolchain as tc   # fix_tbd_targets: the extracted stubs must load in released ld64.lld
 
 WANT = '/Platforms/iPhoneOS.platform/Developer/SDKs/'
 
@@ -180,6 +182,8 @@ def main():
             r.skip(pad)
             if time.time() - last > 10: last = time.time(); print(f'  {r.total / 2**30:.1f} GB read, {n} SDK files', flush=True)
     materialize(out, links)
+    fixed = sum(tc.fix_tbd_targets(p) for p in out.iterdir() if p.suffix == '.sdk' and p.is_dir())
+    if fixed: print(f'  rewrote arm64e.x1 targets in {fixed} .tbd stubs (released ld64.lld rejects that slice name)')
     bad = [p for p in out.rglob('*') if p.is_file() and p.stat().st_size >= len(CANARY) and is_canary(p.open('rb').read(64), p.stat().st_size)]
     if bad: print(f'  WARNING: {len(bad)} files still hold a canary, e.g. {bad[0]}')
     sdks = sorted(p for p in out.iterdir() if p.suffix == '.sdk' and p.is_dir())
