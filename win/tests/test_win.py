@@ -380,6 +380,63 @@ class NroCollection(unittest.TestCase):
         self.assertIn('dm_module_nearest_sym', (REPO / 'dm/host/loader.c').read_text())
         self.assertIn('dm_module_nearest_sym(fmod[k]', (REPO / 'dm/host/hle_thread.c').read_text())
 
+    def test_crash_dump_survives_stack_overflow(self):
+        # Guilty Gear run #24: region_cap worked, then recursive allocation overflowed the
+        # 64 MiB main-thread stack. The crash handler faulted again reading below sp
+        # (direct deref, nested SIGBUS blocked while the handler runs) and the 15 s
+        # safety alarm landed on the UI thread, which parked in crash_gate's pause():
+        # a crash became an indefinite black screen. Stack words are read safely now,
+        # a SIGALRM that finds a dump owned exits whoever receives it, and the first
+        # guest OutputDebugString lines are always logged (the suppressed 91-char
+        # AllocateMemoryPage message is what names the primary failure).
+        crash = (REPO / 'dm/host/crash.c').read_text()
+        self.assertIn('stack_word(sp, i, &v)', crash)
+        self.assertNotIn('((uint64_t *)sp)[i]', crash)
+        self.assertIn('if (sig == SIGALRM) _exit(128 + sig);', crash)
+        svc = (REPO / 'dm/host/hle_svc.c').read_text()
+        self.assertIn('atomic_fetch_add(&ndbg, 1) < 16', svc)
+        # And the engine is told the capped size: the qword beside the region out
+        # pointer that still holds the original ask is its size global (Pikmin's
+        # adjacent base/size layout); equality-validated, logged either way.
+        self.assertIn('engine region size told', svc)
+        self.assertIn('v != t_rgn_asked', svc)
+
+
+class IncreasedMemoryLimit(unittest.TestCase):
+    # The IPA asks for com.apple.developer.kernel.increased-memory-limit in the executable's ad-hoc signature
+    # (win/macho_sign.py, on by default); the signing tool keeps it only when the App ID allows it, and inside
+    # LiveContainer the limit is LiveContainer's own App ID's (GetMoreRam + reinstall), which no guest IPA grants.
+    def test_signature_carries_and_reads_back_the_entitlement(self):
+        import macho_sign
+        def seg(name, fileoff, filesize):
+            return struct.pack('<II16sQQQQIIII', 0x19, 72, name.ljust(16, b'\0'), 0, 0x4000, fileoff, filesize, 7, 5, 0, 0)
+        cmds = seg(b'__TEXT', 0, 0x1000) + seg(b'__LINKEDIT', 0x1000, 0x10) + struct.pack('<IIII', 0x1d, 16, 0x1000, 0x10)
+        exe = struct.pack('<IiiIIIII', 0xfeedfacf, 0x0100000c, 0, 2, 3, len(cmds), 0, 0) + cmds
+        exe = exe.ljust(0x1000, b'\0') + b'\0' * 0x10   # placeholder signature ld64.lld -adhoc_codesign leaves
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / 'DmIOS'; f.write_bytes(exe)
+            self.assertIsNone(macho_sign.entitlements_of(str(f)))
+            ents = {'com.apple.developer.kernel.increased-memory-limit': True}
+            macho_sign.sign(str(f), 'org.nxnativewindows.0100ab401f136000', ents)
+            self.assertEqual(macho_sign.entitlements_of(str(f)), ents)
+            self.assertIn(b'com.apple.developer.kernel.increased-memory-limit</key>', f.read_bytes())
+
+    def test_build_verifies_and_ships_the_entitlements(self):
+        build = (WIN / 'build_app.py').read_text()
+        self.assertIn("'com.apple.developer.kernel.increased-memory-limit': True", build)
+        self.assertIn('macho_sign.entitlements_of', build)          # read back, die if the ask was lost
+        self.assertIn("'DmIOS.entitlements'", build)                # plist copy in the bundle for signing tools
+        self.assertIn("os.environ.get('NXW_ENTITLEMENTS', '1') != '0'", build)   # on unless --no-entitlements
+
+    def test_install_text_and_launcher_name_the_livecontainer_caveat(self):
+        y = (REPO / '.github/workflows/universal-ipa.yml').read_text()
+        self.assertEqual(y.count('already asks for Increased Memory Limit'), 2)   # Windows and Linux INSTALL.txt
+        self.assertEqual(y.count('GetMoreRam'), 2)
+        self.assertIn("LiveContainer's own App ID", y)
+        launcher = (WIN / 'ios/Launcher.m').read_text()
+        self.assertIn('GetMoreRam', launcher)
+        self.assertIn("LiveContainer's own App ID", launcher)
+
 
 def odc(name, mode, data=b'', ino=1):
     n = name.encode() + b'\0'
