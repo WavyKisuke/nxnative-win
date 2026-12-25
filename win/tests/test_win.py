@@ -65,6 +65,23 @@ class Mcpu(unittest.TestCase):
         self.assertEqual(build_app.pick_mcpu('clang', 'arm64-apple-ios26.0', run=ok), 'apple-a18')
 
 
+class TbdTargets(unittest.TestCase):
+    def test_arm64e_x1_slice_renamed_and_deduplicated(self):
+        with tempfile.TemporaryDirectory() as d:
+            sdk = Path(d)
+            (sdk / 'Foundation.tbd').write_text('--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-ios, arm64e.x1-ios ]\nexports:\n  - targets: [ arm64-ios, arm64e-ios, arm64e.x1-ios ]\n    symbols: [ _x ]\n')
+            (sdk / 'OnlyX1.tbd').write_text('targets: [ arm64e.x1-ios ]\n')   # renaming, not deleting, keeps the list non-empty
+            (sdk / 'Plain.tbd').write_text('targets: [ arm64-ios ]\n')
+            (sdk / 'notes.txt').write_text('targets: [ arm64e.x1-ios ]\n')
+            self.assertEqual(toolchain.fix_tbd_targets(sdk), 2)
+            self.assertIn('targets: [ arm64e-ios ]', (sdk / 'Foundation.tbd').read_text())
+            self.assertIn('targets: [ arm64-ios, arm64e-ios ]', (sdk / 'Foundation.tbd').read_text())
+            self.assertEqual((sdk / 'OnlyX1.tbd').read_text(), 'targets: [ arm64e-ios ]\n')
+            self.assertEqual((sdk / 'Plain.tbd').read_text(), 'targets: [ arm64-ios ]\n')
+            self.assertIn('arm64e.x1', (sdk / 'notes.txt').read_text())   # only stubs are rewritten
+            self.assertEqual(toolchain.fix_tbd_targets(sdk), 0)   # idempotent
+
+
 class Shim(unittest.TestCase):
     def run_mapped(self, code):
         env = dict(os.environ, PYTHONPATH=str(WIN / 'pyshim'), NXW_SHIM_TRACE='1')
@@ -235,7 +252,7 @@ class Xip(unittest.TestCase):
         sdk = './Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/'
         cpio = (odc('./Xcode.app/Contents/Info.plist', 0o100644, b'skip me') + odc(sdk + 'iPhoneOS.sdk', 0o040755) +
                 odc(sdk + 'iPhoneOS.sdk/SDKSettings.json', 0o100644, b'{"Version": "26.0"}', ino=7) +
-                odc(sdk + 'iPhoneOS.sdk/usr/lib/libz.tbd', 0o120755, b'libz.1.tbd') + odc(sdk + 'iPhoneOS.sdk/usr/lib/libz.1.tbd', 0o100644, b'tbd', ino=8) +
+                odc(sdk + 'iPhoneOS.sdk/usr/lib/libz.tbd', 0o120755, b'libz.1.tbd') + odc(sdk + 'iPhoneOS.sdk/usr/lib/libz.1.tbd', 0o100644, b'targets: [ arm64e-ios, arm64e.x1-ios ]', ino=8) +
                 odc(sdk + 'iPhoneOS.sdk/usr/include/canary.h', 0o100644, b'NULLcanary' + b'\0' * 6, ino=9) +   # Xcode 27: a hard link whose bytes another entry carries
                 odc('./Xcode.app/Contents/Developer/Platforms/MacOSX.platform/x/canary.h', 0o100644, b'#define REAL 1\n\0', ino=9) +
                 odc(sdk + 'iPhoneOS.sdk/F.framework/Versions/Current', 0o120755, b'A') + odc(sdk + 'iPhoneOS.sdk/F.framework/Headers', 0o120755, b'Versions/Current/Headers') +
@@ -254,7 +271,7 @@ class Xip(unittest.TestCase):
             sys.argv = ['extract_xip.py', str(p), str(out)]
             extract_xip.main()
             self.assertEqual((out / 'iPhoneOS.sdk/SDKSettings.json').read_bytes(), b'{"Version": "26.0"}')
-            self.assertEqual((out / 'iPhoneOS.sdk/usr/lib/libz.tbd').read_bytes(), b'tbd')
+            self.assertEqual((out / 'iPhoneOS.sdk/usr/lib/libz.tbd').read_bytes(), b'targets: [ arm64e-ios ]')   # arm64e.x1 rewritten at extraction
             self.assertFalse((out / 'Info.plist').exists()); self.assertFalse((out / 'iPhoneOS26.0.sdk').exists())
             self.assertEqual((out / 'iPhoneOS.sdk/usr/include/canary.h').read_bytes(), b'#define REAL 1\n\0')
             self.assertEqual((out / 'iPhoneOS.sdk/F.framework/Headers/f.h').read_bytes(), b'int f;')   # a link through a link
@@ -365,11 +382,59 @@ class MergeShards(unittest.TestCase):
             self.assertTrue((shader / 'cache/b-x/k_b.json').exists())
             self.assertTrue((shader / 'ios/b-x/k_b.metallib').exists())
             self.assertFalse((shader / 'cache/b-x/_b_build.json').exists())
-            # a paired pixel shader duplicated into another shard (vs_pad) folds when its bytes agree
+            # a paired pixel shader duplicated into another shard (vs_pad) folds when its bytes agree,
+            # and when its JSON differs only in formatting or key order
             (b / 'cache/b-x').mkdir(parents=True); (b / 'cache/b-x/k_b.json').write_text('{}')
             self.assertEqual(merge_shader_shards.merge(shader, [b]), 0)
-            (b / 'cache/b-x/k_b.json').write_text('{"other":1}')
-            with self.assertRaises(SystemExit): merge_shader_shards.merge(shader, [b])
+            (a / 'cache/b-x/j_b.json').write_text('{"a": 1, "b": 2}')
+            (b / 'cache/b-x/j_b.json').write_text('{\n "b": 2,\n "a": 1\n}')
+            self.assertEqual(merge_shader_shards.merge(shader, [a, b]), 1)
+            self.assertTrue((shader / 'cache/b-x/j_b.json').exists())
+
+    def test_conflicting_shader_is_dropped_not_picked(self):
+        # run #15: two shards disagreed on a duplicated shader's reflection JSON (compiler identity /
+        # side-variant metadata), and the merge died after every shard had succeeded. The key is dropped
+        # whole -- b-<chain>/, ios/, CAS index and CAS outputs, restored copies included -- so the final
+        # full build recompiles that one shader; other shaders still merge.
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td); shader = td / 'shader'; a, b = td / 'a', td / 'b'
+            key, digest = '1d4555c3e67541fc', 'ab' * 32
+            for root, compiler in ((a, 'aaa'), (b, 'bbb')):
+                (root / 'cache/b-x').mkdir(parents=True)
+                (root / f'cache/b-x/{key}_b.json').write_text('{"chain_compiler": "%s", "bindings": []}' % compiler)
+                (root / f'cache/b-x/{key}_b.metallib').write_bytes(b'lib-' + compiler.encode())
+                (root / 'ios/b-x').mkdir(parents=True); (root / f'ios/b-x/{key}_b.metallib').write_bytes(b'ios')
+                (root / 'cache/cas/index').mkdir(parents=True)
+                (root / f'cache/cas/index/{key}.json').write_text('{"digest": "%s"}' % digest)
+                (root / f'cache/cas/shader/{digest}/mac').mkdir(parents=True)
+                (root / f'cache/cas/shader/{digest}/mac/{key}_b.json').write_text('{}')
+            (a / 'cache/b-x/aaaaaaaaaaaaaaaa_b.json').write_text('{}')   # an unduplicated shader still merges
+            (shader / 'cache/cas/index').mkdir(parents=True)             # a restored copy is dropped too
+            (shader / f'cache/cas/index/{key}.json').write_text('{"digest": "%s"}' % digest)
+            out = io.StringIO()
+            with mock.patch('sys.stdout', out):
+                self.assertEqual(merge_shader_shards.merge(shader, [a, b]), 1)
+            self.assertIn(key, out.getvalue()); self.assertIn('chain_compiler', out.getvalue())
+            self.assertTrue((shader / 'cache/b-x/aaaaaaaaaaaaaaaa_b.json').exists())
+            self.assertEqual([p for p in shader.rglob('*') if key in p.name or digest in p.parts], [])
+
+    def test_conflicting_cas_digest_entry_is_dropped(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td); shader = td / 'shader'; a, b = td / 'a', td / 'b'
+            for root, lib in ((a, b'one'), (b, b'two')):
+                (root / 'cache/cas/metallib/ios/ab').mkdir(parents=True)
+                (root / 'cache/cas/metallib/ios/ab/cdef.metallib').write_bytes(lib)
+                (root / 'cache/b-x').mkdir(parents=True); (root / 'cache/b-x/inputs.tsv').write_text(lib.decode())
+                (root / 'cache/cas/metallib/filled.json').write_text('{"%s": 1}' % root)
+            self.assertEqual(merge_shader_shards.merge(shader, [a, b]), 0)
+            self.assertEqual([p for p in shader.rglob('*') if p.is_file()], [])
+
+    def test_conflicting_non_shader_file_is_an_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td); a, b = td / 'a', td / 'b'
+            for root, text in ((a, 'one'), (b, 'two')):
+                (root / 'cache/b-x').mkdir(parents=True); (root / 'cache/b-x/notes.tsv').write_text(text)
+            with self.assertRaises(SystemExit): merge_shader_shards.merge(td / 'shader', [a, b])
 
     def test_universal_workflow_sharding(self):
         y = (REPO / '.github/workflows/universal-ipa.yml').read_text()
