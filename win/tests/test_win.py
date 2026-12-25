@@ -5,7 +5,7 @@ from pathlib import Path
 WIN = Path(__file__).resolve().parents[1]
 REPO = WIN.parent
 sys.path.insert(0, str(WIN)); sys.path.insert(0, str(WIN / 'sdk'))
-import xcrun, build_app, extract_xip, toolchain, build_ipa_windows
+import xcrun, build_app, extract_xip, toolchain, build_ipa_windows, merge_shader_shards
 from unittest import mock
 
 
@@ -350,6 +350,56 @@ class PackIpa(unittest.TestCase):
             self.assertEqual(modes['Payload/DmIOS.app/DmIOS'] & 0o777, 0o755)
             self.assertEqual(modes['Payload/DmIOS.app/Info.plist'] & 0o777, 0o644 if os.name == 'nt' else modes['Payload/DmIOS.app/Info.plist'] & 0o777)
 
+
+class MergeShards(unittest.TestCase):
+    def test_merge_conflict_and_skips(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td); shader = td / 'shader'
+            a, b = td / 'a', td / 'b'
+            (a / 'cache/b-x').mkdir(parents=True); (a / 'cache/b-x/k_b.json').write_text('{}')
+            (a / 'cache/b-x/_b_build.json').write_text('[partial]')
+            (b / '0100AB401F136000_build/shader/ios/b-x').mkdir(parents=True)
+            (b / '0100AB401F136000_build/shader/ios/b-x/k_b.metallib').write_bytes(b'lib')
+            (b / 'ios/b-x.key').parent.mkdir(parents=True); (b / 'ios/b-x.key').write_text('reuse')
+            self.assertEqual(merge_shader_shards.merge(shader, [a, b]), 2)
+            self.assertTrue((shader / 'cache/b-x/k_b.json').exists())
+            self.assertTrue((shader / 'ios/b-x/k_b.metallib').exists())
+            self.assertFalse((shader / 'cache/b-x/_b_build.json').exists())
+            (b / 'cache/b-x').mkdir(parents=True); (b / 'cache/b-x/k_b.json').write_text('{"other":1}')
+            with self.assertRaises(SystemExit): merge_shader_shards.merge(shader, [b])
+
+    def test_universal_workflow_sharding(self):
+        y = (REPO / '.github/workflows/universal-ipa.yml').read_text()
+        for want in ('shard-windows:', 'shard-linux:', 'needs: shard-windows', 'needs: shard-linux',
+                     '--shader-shard', '--shaders-only', 'merge_shader_shards.py', 'shader-shard-Windows-*',
+                     'shader-shard-Linux-*', 'default: "1"'):
+            self.assertIn(want, y)
+
+
+class OneLaunch(unittest.TestCase):
+    def test_metal_link_parks_library_metallib_moves_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            (td / 'tools/bin').mkdir(parents=True)
+            fake = '#!/bin/sh\necho "$0 $@" >> "$FAKE_LOG"\nwhile [ $# -gt 0 ]; do if [ "$1" = -o ]; then echo libbytes > "$2"; fi; shift; done\n'
+            for tool in ('metal.exe', 'metallib.exe'):
+                f = td / 'tools/bin' / tool; f.write_text(fake); f.chmod(0o755)
+            wine = td / 'wine'; wine.write_text('#!/bin/sh\nexec "$@"\n'); wine.chmod(0o755)
+            (td / 'x.metal').write_text('kernel void k() {}')
+            code = f"""
+import subprocess
+subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metal', '-c', '-O1', '-mios-version-min=18.0', {str(td / 'x.metal')!r}, '-o', {str(td / 'x.air')!r}], check=True)
+subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metallib', {str(td / 'x.air')!r}, '-o', {str(td / 'x.metallib')!r}], check=True)
+"""
+            env = dict(os.environ, PYTHONPATH=str(WIN / 'pyshim'), NXW_LINUX='1', NXW_METAL_ONE_LAUNCH='1',
+                       NXW_METAL_TOOLS=str(td / 'tools'), NXW_WINE=str(wine), FAKE_LOG=str(td / 'log'))
+            r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((td / 'x.metallib').read_text().strip(), 'libbytes')
+            log = (td / 'log').read_text()
+            self.assertEqual(log.count('metal.exe'), 1, log)       # one launch, not two
+            self.assertNotIn('metallib.exe', log)
+            self.assertNotIn(' -c ', log)                          # link mode, no -c
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
