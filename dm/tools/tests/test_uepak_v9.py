@@ -327,6 +327,33 @@ class EncryptedKeyForms(unittest.TestCase):
     def test_aes_provider_self_test(self):
         self.assertTrue(uepak.aes_provider())
 
+    def test_aes_backend_is_platform_gated(self):
+        # Run #11 (Linux): the provider probe tried libSystem.B.dylib first, the driver's Linux shim answered
+        # with its Windows CNG CCCrypt, and the self-test died on ctypes.WinDLL. Selection is by platform now:
+        # Linux never probes CommonCrypto, so no shim can hijack it away from OpenSSL.
+        self.assertEqual(uepak._aes_backend('linux'), 'openssl')
+        self.assertEqual(uepak._aes_backend('darwin'), 'commoncrypto')
+        self.assertEqual(uepak._aes_backend('win32'), 'cng-shim')
+        if sys.platform.startswith('linux'):
+            self.assertIn(uepak.aes_provider(), ('OpenSSL libcrypto', 'cryptography package'))
+
+    def test_aes_provider_under_linux_shim_has_no_windll(self):
+        # The exact run #11 shape: NXW_LINUX shim on PYTHONPATH, encrypted-pak AES self-test. It must reach
+        # OpenSSL (or cryptography), never ctypes.WinDLL. Skipped off Linux, where the shim is not loaded so.
+        if not sys.platform.startswith('linux'):
+            self.skipTest('Linux shim shape')
+        import subprocess
+        env = dict(os.environ, NXW_LINUX='1',
+                   PYTHONPATH=os.pathsep.join([str(REPO / 'win/pyshim'), str(REPO / 'dm/gfx/tools'), str(REPO / 'dm/tools')]))
+        code = ('import ctypes\n'
+                'assert not hasattr(ctypes, "WinDLL")\n'
+                'import uepak\n'
+                'print(uepak.aes_provider())\n')
+        r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(r.stdout.strip(), ('OpenSSL libcrypto', 'cryptography package'))
+        self.assertNotIn('WinDLL', r.stderr)
+
     def test_split_q_literals(self):
         key = bytes(range(32, 64))
         ro = bytearray(0x1000); ro[0x200:0x210] = key[:16]; ro[0x800:0x810] = key[16:]
