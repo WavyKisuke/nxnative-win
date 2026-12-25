@@ -127,7 +127,19 @@ static void crash_gate(int sig) {
     uintptr_t me = (uintptr_t)pthread_self(), none = 0;
     if (atomic_compare_exchange_strong(&g_crash_owner, &none, me)) { alarm(15); return; }
     if (none == me) _exit(128 + sig);
+    // The 15 s safety alarm is process-directed: it can land on a thread that is not printing the dump (Guilty Gear Strive run #24: it landed on the UI
+    // thread, which parked here in pause() while the crashing thread spun on an undeliverable nested SIGBUS, and the black screen never ended). A SIGALRM
+    // that finds a dump already owned is that safety expiring, whoever receives it: end the process instead of parking. A first-entry SIGALRM (the
+    // DM_WATCH timeout, no owner yet) still claims ownership above and dumps as before.
+    if (sig == SIGALRM) _exit(128 + sig);
     for (;;) pause();
+}
+// One stack word, read with vm_read_overwrite so an unreadable word (sp in the guard page on a stack overflow) fails instead of faulting inside the
+// crash handler: the handler's own SIGBUS is blocked while it runs (no SA_NODEFER), so a nested fault spins in signal delivery and the dump never ends
+// (Guilty Gear Strive run #24: the below-sp dump stopped at its first word). Returns 0 when the word cannot be read.
+static int stack_word(uint64_t sp, int i, uint64_t *out) {
+    vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)(sp + (uint64_t)(int64_t)i * 8), 8, (vm_address_t)out, &got) == KERN_SUCCESS && got == 8;
 }
 static void on_crash(int sig, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_;
@@ -167,12 +179,14 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     // Stack scan: when the frame chain is broken (a return address was overwritten, pc = lr lands on garbage) the backtrace prints nothing; scan 512 words up from sp and list everything that resolves to a module / host symbol (nearest callers first)
     {   uint64_t sp = uc->uc_mcontext->__ss.__sp;   // The frame just popped (when a return address was overwritten, the bad value and the leftovers of whatever overwrote it sit below sp)
         fprintf(stderr, "[dm] fp=%#llx  0x100 bytes below sp:", (unsigned long long)uc->uc_mcontext->__ss.__fp);
-        for (int i = -32; i < 0 && sp && !(sp & 7); i++) fprintf(stderr, "%s%llx", (i + 32) % 4 ? " " : "\n[dm]   ", (unsigned long long)((uint64_t *)sp)[i]);
+        for (int i = -32; i < 0 && sp && !(sp & 7); i++) { uint64_t v;
+            if (stack_word(sp, i, &v)) fprintf(stderr, "%s%llx", (i + 32) % 4 ? " " : "\n[dm]   ", (unsigned long long)v);
+            else fprintf(stderr, "%s<unreadable>", (i + 32) % 4 ? " " : "\n[dm]   "); }
         fputc('\n', stderr); }
     {   uint64_t sp = uc->uc_mcontext->__ss.__sp; int n = 0;
         fprintf(stderr, "[dm] stack scan sp=%#llx:", (unsigned long long)sp);
         for (int i = -32; i < 512 && n < 24 && sp && !(sp & 7); i++) {
-            uint64_t v = ((uint64_t *)sp)[i]; Dl_info di;
+            uint64_t v; if (!stack_word(sp, i, &v)) continue; Dl_info di;
             if (v < 0x100000000ull || (v & 3)) continue;
             int mod = -1; for (int k = 0; k < g_nmod; k++) { uint64_t b = (uint64_t)(uintptr_t)g_mod[k].base; if (v >= b && v < b + g_mod[k].size) mod = k; }
             if (mod >= 0) { fprintf(stderr, " [%+d]%s+%#llx", i * 8, g_mod[mod].name, (unsigned long long)(v - (uint64_t)(uintptr_t)g_mod[mod].base)); n++; }

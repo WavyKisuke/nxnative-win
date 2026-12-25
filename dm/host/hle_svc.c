@@ -293,7 +293,7 @@ static void *alias_windows_thread(void *arg) {
 // A region of 256 MB or more is logged when made; DM_REGIONS=<file> writes the live table every 2 s (the NSP script's heap check reads it, with a Switch-sized DM_ALIAS_SIZE)
 typedef struct { uint64_t off, size, via; char who[40]; } region_t;   // via: the outermost sdk return address on the way (the SDK API the request came through)
 static region_t *g_rgn; static int g_nrgn, g_rgn_cap; static pthread_mutex_t g_rgn_lock = PTHREAD_MUTEX_INITIALIZER;   // grows as needed: Unity 6 takes all its memory as regions
-static _Thread_local uint64_t t_rgn_size, t_rgn_via; static _Thread_local char t_rgn_who[40];
+static _Thread_local uint64_t t_rgn_size, t_rgn_via, t_rgn_out, t_rgn_asked; static _Thread_local char t_rgn_who[40];
 // Where a request at an sdk function's entry gate returns to in the game: buf gets "main+0x…", *via the outermost sdk return address on the way (0 = none)
 static void guest_caller(const uint64_t *r, char *buf, size_t n, uint64_t *via) {
     // at the function's entry the return address is the x30 the gate block pushed above the gate's register frame (regs + 800: x29, x30; entry.S), x30 itself holds the gate's own
@@ -321,6 +321,7 @@ static void region_ask(uint64_t *r, int param) {
     // tag = pre-word = 0x1001, timeout -1: a legit wait whose predicate was never set up). Without the argument the default 62 GB request
     // reaches this gate and is shrunk to fit. Off by default: an allocator that places by fixed offsets in its region (Super Smash Bros.
     // Ultimate's page allocator) would rather fail than shrink, so only a profile that asks for it gets it.
+    t_rgn_out = r[1]; t_rgn_asked = r[2];   // VammManager::AllocateAddressRegion(this, uintptr_t *out, size_t size): region_got tells the engine the capped size (below)
     if ((DM_GAME_REGION_CAP || getenv("DM_REGION_CAP")) && r[2] > 0x10000000ull) {
         mem_init();
         uint64_t reach = 0x3e00000;
@@ -351,6 +352,25 @@ static void region_got(uint64_t *r, int param) {
     pthread_mutex_unlock(&g_rgn_lock);
     if (!kept) { static _Atomic int once; if (!atomic_fetch_add(&once, 1)) LOG("[RED] address region table: out of memory at %d regions, later ones are not in it", g_nrgn); }
     if (t_rgn_size >= 0x10000000) LOG("[mem] address region %.2f GB at alias +%.2f GB, returning to %s", t_rgn_size / 1073741824.0, (a - ab) / 1073741824.0, t_rgn_who);
+    // Tell the engine the true size. region_cap shrinks only this SDK request; the engine's own size global still holds the original ask
+    // (Guilty Gear Strive run #24: 62 GB believed, 4.06 GB granted, FMallocBinned3 committed past the real end and its AllocateMemoryPage
+    // failure path recursed into a stack overflow). Pikmin 4's nninitStartup keeps base and size as adjacent qwords and stores the size
+    // before the call (its patches.py cuts both orr sites); Guilty Gear's is the same UE family with the same trap. So: if the qword
+    // beside the out pointer still equals the original ask, it is that size global -- write the capped size before the engine resumes
+    // and derives end pointers or pool layouts from it. The equality check makes a different layout a log line, not a stray write.
+    if (t_rgn_asked > t_rgn_size && t_rgn_out) {
+        int told = 0;
+        for (int k = 0; k < 2 && !told; k++) {
+            uint64_t at = t_rgn_out + (k ? -8 : 8), v = 0; vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)at, 8, (vm_address_t)&v, &got) != KERN_SUCCESS || got != 8 || v != t_rgn_asked) continue;
+            if (vm_write(mach_task_self(), (vm_address_t)at, (vm_offset_t)&t_rgn_size, 8) == KERN_SUCCESS) {
+                LOG("[mem] engine region size told: %.2f GB at out%+d (was %.2f GB, region_cap)", t_rgn_size / 1073741824.0, k ? -8 : 8, t_rgn_asked / 1073741824.0);
+                told = 1;
+            }
+        }
+        if (!told) LOG("[RED] engine region size not told: no qword beside the out pointer holds the %.2f GB ask (region_cap granted %.2f GB); the engine still believes the ask", t_rgn_asked / 1073741824.0, t_rgn_size / 1073741824.0);
+        t_rgn_asked = 0;
+    }
 }
 static void region_free(uint64_t *r, int param) {
     (void)param;
@@ -697,7 +717,18 @@ static uint64_t svc_dispatch_inner(int num, uint64_t *regs, uint64_t orig_addr) 
     }
     case 0x1E: guest_clock_read_wait(); regs[0] = 0; regs[1] = guest_ns() * 12 / 625; return 0;   // GetSystemTick
     case 0x27: {  // OutputDebugString(str, len)
-        if (g_flag.dbg) fprintf(stderr, "[guest] %.*s\n", (int)regs[1], (char *)regs[0]);
+        // The first few are always logged, DM_DBG or not: an SDK diag/assert path prints its message this way before it aborts, and when that path
+        // re-enters the allocator the message is the one line that names the failure (Guilty Gear Strive run #24: ~27k identical 91-char messages
+        // inside a recursive AllocateMemoryPage failure, all suppressed, then a stack overflow). Bounded (16 lines, 240 chars, read safely) so a
+        // chatty game cannot flood the log; DM_DBG still prints every one.
+        static _Atomic int ndbg;
+        if (g_flag.dbg || atomic_fetch_add(&ndbg, 1) < 16) {
+            char buf[241]; uint64_t len = regs[1] < sizeof buf - 1 ? regs[1] : sizeof buf - 1; vm_size_t got = 0;
+            if (len && vm_read_overwrite(mach_task_self(), (vm_address_t)regs[0], (vm_size_t)len, (vm_address_t)buf, &got) == KERN_SUCCESS && got == len) {
+                buf[len] = 0; for (uint64_t i = 0; i < len; i++) if (buf[i] == '\n' || buf[i] == '\r') buf[i] = ' ';
+                fprintf(stderr, "[guest] %s\n", buf);
+            }
+        }
         regs[0] = 0; return 0;
     }
     case 0x29: {  // GetInfo(out*, id, handle, subid) → x1 = value
