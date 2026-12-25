@@ -123,14 +123,39 @@ SSF("_ZN2nn3ssl10Connection4PeekEPcPij", h_ssl_CnPeek, void *self, char *b, int 
 SSF("_ZN2nn3ssl10Connection4PollEPNS1_9PollEventES3_j", h_ssl_CnPoll, void *self, void *o, void *i, unsigned t) { (void)self; (void)o; (void)i; (void)t; return RES_FAIL; }
 HLE_FORCE("_ZN2nn3ssl10Connection4ReadEPcj", "ssl service (cut): read returns -1", int, h_ssl_CnRead, void *self, char *b, unsigned n) { (void)self; (void)b; (void)n; return -1; }
 HLE_FORCE("_ZN2nn3ssl10Connection5WriteEPKcj", "ssl service (cut): write returns -1", int, h_ssl_CnWrite, void *self, const char *b, unsigned n) { (void)self; (void)b; (void)n; return -1; }
-// C interface: all return nnResult
-#define SSC(m, cname) HLE_FORCE(m, "ssl service (cut): fails", Result, cname, void) { return RES_FAIL; }
-SSC("nnsslConnectionCreate", h_nssl_Create) SSC("nnsslConnectionDestroy", h_nssl_Destroy)
-SSC("nnsslConnectionDoHandshakeWithCertBuffer", h_nssl_Handshake) SSC("nnsslConnectionGetConnectionId", h_nssl_GetId)
-SSC("nnsslConnectionGetNextAlpnProto", h_nssl_GetAlpn) SSC("nnsslConnectionGetVerifyCertError", h_nssl_VerifyErr)
-SSC("nnsslConnectionPeek", h_nssl_Peek) SSC("nnsslConnectionPending", h_nssl_Pending) SSC("nnsslConnectionRead", h_nssl_Read)
-SSC("nnsslConnectionSetHostName", h_nssl_SetHost) SSC("nnsslConnectionSetIoMode", h_nssl_SetIo)
-SSC("nnsslConnectionSetNextAlpnProto", h_nssl_SetAlpn) SSC("nnsslConnectionSetOption", h_nssl_SetOpt)
-SSC("nnsslConnectionSetSessionCacheMode", h_nssl_SetCache) SSC("nnsslConnectionSetSocketDescriptor", h_nssl_SetSock)
-SSC("nnsslConnectionSetVerifyOption", h_nssl_SetVerify) SSC("nnsslConnectionWrite", h_nssl_Write)
-SSC("nnsslContextDestroy", h_nssl_CtxDestroy) SSC("nnsslContextGetContextId", h_nssl_CtxGetId)
+// C interface: all return nnResult. Keep the real argument lists: these are called
+// from guest code through forced symbol resolution, and output parameters must be
+// initialized even when the offline implementation returns an error.
+#define NSSL_OUT_MIN 0x1000000ULL
+static void nssl_zero_u32(uintptr_t p) {
+    if (p >= NSSL_OUT_MIN && (p & 3u) == 0) *(uint32_t *)p = 0;
+}
+static void nssl_zero_u64(uintptr_t p) {
+    if (p >= NSSL_OUT_MIN && (p & 7u) == 0) *(uint64_t *)p = 0;
+}
+static void nssl_zero_count_or_size(uintptr_t a2, uintptr_t a3) {
+    // SDK Read/Write/Peek use (connection, buffer, outCount, size). Some SDK
+    // revisions expose the final two values in the opposite order; distinguish
+    // the guest pointer from the small byte count without dereferencing a size.
+    uintptr_t out = a2 >= NSSL_OUT_MIN ? a2 : (a3 >= NSSL_OUT_MIN ? a3 : 0);
+    nssl_zero_u32(out);
+}
+HLE_FORCE("nnsslConnectionCreate", "offline SSL: preserve the C API ABI and report unavailable", Result, h_nssl_Create, void *obj, void *ctx) { (void)obj; (void)ctx; return RES_FAIL; }
+HLE_FORCE("nnsslConnectionDestroy", "offline SSL: preserve the C API ABI and report unavailable", Result, h_nssl_Destroy, void *obj) { (void)obj; return RES_FAIL; }
+HLE_FORCE("nnsslConnectionDoHandshakeWithCertBuffer", "offline SSL: preserve the C API ABI and report unavailable", Result, h_nssl_Handshake, void *obj, const void *cert, uint32_t cert_size) { (void)obj; (void)cert; (void)cert_size; return RES_FAIL; }
+HLE_FORCE("nnsslConnectionGetConnectionId", "offline SSL: initialize output and report unavailable", Result, h_nssl_GetId, void *obj, uint64_t *out) { (void)obj; if (out) nssl_zero_u64((uintptr_t)out); return RES_FAIL; }
+HLE_FORCE("nnsslConnectionGetNextAlpnProto", "offline SSL: initialize output and report unavailable", Result, h_nssl_GetAlpn, void *obj, void *buf, uint32_t *out_len) { (void)obj; (void)buf; if (out_len) nssl_zero_u32((uintptr_t)out_len); return RES_FAIL; }
+HLE_FORCE("nnsslConnectionGetVerifyCertError", "offline SSL: initialize output and report unavailable", Result, h_nssl_VerifyErr, void *obj, uint32_t *out) { (void)obj; if (out) nssl_zero_u32((uintptr_t)out); return RES_FAIL; }
+HLE_FORCE("nnsslConnectionPeek", "offline SSL: initialize byte count and report unavailable", Result, h_nssl_Peek, void *obj, void *buf, uintptr_t a2, uintptr_t a3) { (void)obj; (void)buf; nssl_zero_count_or_size(a2, a3); return RES_FAIL; }
+HLE_FORCE("nnsslConnectionPending", "offline SSL: initialize pending count and report unavailable", Result, h_nssl_Pending, void *obj, uint32_t *out) { (void)obj; if (out) nssl_zero_u32((uintptr_t)out); return RES_FAIL; }
+HLE_FORCE("nnsslConnectionRead", "offline SSL: initialize byte count and report unavailable", Result, h_nssl_Read, void *obj, void *buf, uintptr_t a2, uintptr_t a3) { (void)obj; (void)buf; nssl_zero_count_or_size(a2, a3); return RES_FAIL; }
+HLE_FORCE("nnsslConnectionSetHostName", "offline SSL: preserve the C API ABI and report unavailable", Result, h_nssl_SetHost, void *obj, const char *host, uint32_t len) { (void)obj; (void)host; (void)len; return RES_FAIL; }
+HLE_FORCE("nnsslConnectionSetIoMode", "offline SSL: preserve the C API ABI and report unavailable", Result, h_nssl_SetIo, void *obj, uint32_t mode) { (void)obj; (void)mode; return RES_FAIL; }
+HLE_FORCE("nnsslConnectionSetNextAlpnProto", "offline SSL: preserve the C API ABI and report unavailable", Result, h_nssl_SetAlpn, void *obj, const char *proto, uint32_t len) { (void)obj; (void)proto; (void)len; return RES_FAIL; }
+HLE_FORCE("nnsslConnectionSetOption", "offline SSL: preserve the C API ABI and report unavailable", Result, h_nssl_SetOpt, void *obj, uint32_t option, uint32_t value) { (void)obj; (void)option; (void)value; return RES_FAIL; }
+HLE_FORCE("nnsslConnectionSetSessionCacheMode", "offline SSL: preserve the C API ABI and report unavailable", Result, h_nssl_SetCache, void *obj, uint32_t mode) { (void)obj; (void)mode; return RES_FAIL; }
+HLE_FORCE("nnsslConnectionSetSocketDescriptor", "offline SSL: preserve the C API ABI and report unavailable", Result, h_nssl_SetSock, void *obj, int fd) { (void)obj; (void)fd; return RES_FAIL; }
+HLE_FORCE("nnsslConnectionSetVerifyOption", "offline SSL: preserve the C API ABI and report unavailable", Result, h_nssl_SetVerify, void *obj, uint32_t options) { (void)obj; (void)options; return RES_FAIL; }
+HLE_FORCE("nnsslConnectionWrite", "offline SSL: initialize byte count and report unavailable", Result, h_nssl_Write, void *obj, const void *buf, uintptr_t a2, uintptr_t a3) { (void)obj; (void)buf; nssl_zero_count_or_size(a2, a3); return RES_FAIL; }
+HLE_FORCE("nnsslContextDestroy", "offline SSL: preserve the C API ABI and report unavailable", Result, h_nssl_CtxDestroy, void *obj) { (void)obj; return RES_FAIL; }
+HLE_FORCE("nnsslContextGetContextId", "offline SSL: initialize context id and report unavailable", Result, h_nssl_CtxGetId, void *obj, uint64_t *out) { (void)obj; if (out) nssl_zero_u64((uintptr_t)out); return RES_FAIL; }
