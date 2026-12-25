@@ -5,7 +5,8 @@ from pathlib import Path
 WIN = Path(__file__).resolve().parents[1]
 REPO = WIN.parent
 sys.path.insert(0, str(WIN)); sys.path.insert(0, str(WIN / 'sdk'))
-import xcrun, build_app, extract_xip
+import xcrun, build_app, extract_xip, toolchain, build_ipa_windows
+from unittest import mock
 
 
 class Xcrun(unittest.TestCase):
@@ -20,6 +21,33 @@ class Xcrun(unittest.TestCase):
 
     def test_version_query_untouched(self):
         self.assertEqual(xcrun.metal_args('iphoneos', ['--version']), ['--version'])
+
+
+class WineSpeed(unittest.TestCase):
+    def test_linux_oversubscribes_workers_for_wine_launches(self):
+        self.assertEqual(build_ipa_windows.shader_workers(4, windows=False), 12)
+        self.assertEqual(build_ipa_windows.shader_workers(4, windows=True), 8)
+        self.assertEqual(build_ipa_windows.shader_workers(16, windows=False), 48)
+
+    @unittest.skipIf(os.name == 'nt', 'Wine is the off-Windows route')
+    def test_wine64_preferred_and_env_defaults(self):
+        with mock.patch.object(toolchain.shutil, 'which', side_effect=lambda n: '/usr/bin/' + n), \
+             mock.patch.object(toolchain, 'setting', return_value=None):
+            self.assertEqual(toolchain.wine(), '/usr/bin/wine64')
+            self.assertEqual(toolchain.cmd('/tools/metal.exe'), ['/usr/bin/wine64', '/tools/metal.exe'])
+        env = {k: v for k, v in os.environ.items() if not k.startswith('WINE')}
+        r = subprocess.run([sys.executable, '-c',
+                            'import sys; sys.path.insert(0, %r); import toolchain, os;'
+                            'print(os.environ.get("WINEDEBUG"), os.environ.get("WINEFSYNC"), os.environ.get("WINEDLLOVERRIDES"))' % str(WIN)],
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(r.stdout.strip(), '-all 1 mscoree,mshtml=', r.stderr)
+
+    def test_universal_workflow_cross_os_cache_and_persistent_wineserver(self):
+        y = (REPO / '.github/workflows/universal-ipa.yml').read_text()
+        self.assertIn('shader-Linux-${{ inputs.title_id }}', y)    # Windows job may restore the Linux cache
+        self.assertIn('shader-Windows-${{ inputs.title_id }}', y)  # Linux job may restore the Windows cache
+        self.assertIn('wineserver -p', y)
+        self.assertIn('WINEFSYNC: "1"', y)
 
 
 class Mcpu(unittest.TestCase):
