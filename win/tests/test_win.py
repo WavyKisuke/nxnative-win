@@ -345,6 +345,14 @@ class NroCollection(unittest.TestCase):
         self.assertIn("tab = out / 'nro.tsv'", src); self.assertIn('NRO collection did not run', src)
         self.assertIn('DM_DT_INIT_WATCH', (REPO / 'dm/host/loader.c').read_text())
 
+    def test_module_inits_run_dependencies_first(self):
+        # Guilty Gear hung in main's DT_INIT waiting on a zeroed sdk global: main's constructors ran
+        # before the sdk module's DT_INIT constructed the libc++ globals they use. rtld runs the
+        # last module first, so run_module_inits must walk the load list in reverse.
+        src = (REPO / 'dm/host/loader.c').read_text()
+        body = src[src.index('void run_module_inits(void)'):]
+        self.assertIn('for (int i = g_nmod - 1; i >= 0; i--)', body[:body.index('\n}')])
+
 
 def odc(name, mode, data=b'', ino=1):
     n = name.encode() + b'\0'
