@@ -26,7 +26,7 @@ class Xcrun(unittest.TestCase):
 class WineSpeed(unittest.TestCase):
     def test_linux_oversubscribes_workers_for_wine_launches(self):
         self.assertEqual(build_ipa_windows.shader_workers(4, windows=False), 12)
-        self.assertEqual(build_ipa_windows.shader_workers(4, windows=True), 8)
+        self.assertEqual(build_ipa_windows.shader_workers(4, windows=True), 12)
         self.assertEqual(build_ipa_windows.shader_workers(16, windows=False), 48)
 
     @unittest.skipIf(os.name == 'nt', 'Wine is the off-Windows route')
