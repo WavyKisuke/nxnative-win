@@ -133,7 +133,22 @@ def main():
             os.environ['NXW_MODS_ROMFS'] = env['NXW_MODS_ROMFS'] = os.pathsep.join(map(str, rdirs))
             up.say(f'mods: {len(rdirs)} RomFS folder(s) to lay over the game files: ' + ', '.join(str(d.relative_to(mdir)) for d in rdirs))
         else: os.environ.pop('NXW_MODS_ROMFS', None); env.pop('NXW_MODS_ROMFS', None)
-        return orig_rewrite(py, repo, exe_dir, out, env, logs, g, provisional)
+        result = orig_rewrite(py, repo, exe_dir, out, env, logs, g, provisional)
+        # NRO collection is upstream rewrite's collect_nros (dm/tools/nro_collect.py), which this driver inherits on Windows and Linux;
+        # verify it actually landed beside the rewritten modules, so a skipped collection fails here instead of as a black screen /
+        # failed nn::ro::LoadModule on device. Refused rows (Epic Online Services) are complete: the host refuses them, game offline.
+        romfs = up.rfs.source(exe_dir.parent)
+        nrrs = [p for p in romfs.rglob('*.nrr') if p.is_file()]
+        tab = out / 'nro.tsv'
+        if nrrs and not tab.is_file():
+            raise BuildError(f'the RomFS registers NROs ({len(nrrs)} .nrr file(s)) but {tab} is missing: NRO collection did not run')
+        if tab.is_file():
+            rows = [l.split('\t')[0] for l in tab.read_text(encoding='utf-8').splitlines() if l.strip() and not l.startswith('#')]
+            mapped = [r for r in rows if r != 'refused']
+            missing = [n for n in mapped if not (out / f'{n}.patched.bin').is_file()]
+            if missing: raise BuildError(f'nro.tsv maps {", ".join(missing)} but the rewrite wrote no image for them')
+            up.say(f'NRO: {len(mapped)} mapped, {rows.count("refused")} refused (online SDK, plays offline) from {len(nrrs)} .nrr file(s)')
+        return result
     up.rewrite = rewrite
     def patch_files(repo, exe_dir, mods, game_id=None):
         f = orig_patch_files(repo, exe_dir, mods, game_id)

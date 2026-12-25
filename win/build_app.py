@@ -283,6 +283,32 @@ def data_help_plist(split, copy_romfs, romfs, image, out_stem, data_size):
         return {'NXWSeparateRomFS': True, 'NXWDataSize': size}
     return {}
 
+def nro_manifest(patched):
+    """(mapped, refused) counts from <patched>/nro.tsv, or None when there is no manifest. The rewrite stage collects the NROs a game registers
+    in RomFS *.nrr files (scripts/build_ipa_from_nsp.py collect_nros -> dm/tools/nro_collect.py, which the Windows/Linux driver runs through
+    upstream's rewrite); gen_embed.py embeds the mapped ones and dm/nro.tsv tells the host about both. A refused row is an online SDK
+    (Epic Online Services) the host never loads: the game plays offline, so 0 mapped + 1 refused is a complete Guilty Gear/Hades pack,
+    while a missing manifest for a game with NRRs means collection was skipped and every LoadModule would fail on device."""
+    tab = Path(patched) / 'nro.tsv'
+    if not tab.is_file(): return None
+    rows = [l.split('\t')[0] for l in tab.read_text(encoding='utf-8').splitlines() if l.strip() and not l.startswith('#')]
+    return rows.count('refused'), [r for r in rows if r != 'refused']   # (refused, mapped names)
+
+
+def check_nros(patched, romfs):
+    """Verify NRO collection reached the app build (Windows/Linux): a RomFS with *.nrr registrations must have a manifest beside the
+    rewritten modules, and every mapped NRO must have its rewritten image for gen_embed.py. Returns a log line."""
+    nrrs = [p for p in rfs.Path(romfs).rglob('*.nrr') if p.is_file()]
+    man = nro_manifest(patched)
+    if man is None:
+        if nrrs: die(f'the RomFS registers NROs ({len(nrrs)} .nrr file(s)) but {patched}/nro.tsv is missing: NRO collection did not run in the rewrite stage (dm/tools/nro_collect.py)')
+        return 'NRO: no .nrr registrations in the RomFS, no manifest'
+    refused, mapped = man
+    missing = [n for n in mapped if not (Path(patched) / f'{n}.patched.bin').is_file()]
+    if missing: die(f'nro.tsv maps {", ".join(missing)} but {patched} has no rewritten image for them (patch_nso.py did not rewrite the collected NROs)')
+    return f'NRO: {len(mapped)} mapped, {refused} refused (online SDK, plays offline) from {len(nrrs)} .nrr file(s)'
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == '--prepare-xcode': die('--prepare-xcode makes an Xcode project: it needs a Mac (this Windows build packs the IPA directly)')
     env = os.environ
@@ -362,6 +388,7 @@ def main():
     (gen / 'profile').mkdir(parents=True); app.mkdir(parents=True)
     t('generate Gen/ (profile header, embedded modules, tables)')
     py(DM / 'games/game.py', 'header', game, gen / 'profile/game_profile.h')
+    t(check_nros(patched, romfs))   # before gen_embed embeds the mapped NROs: a missing manifest fails here, not on device
     flags = py(IOS / 'tools/gen_embed.py', patched, gen / 'embed.S', *mods)
     es = gen / 'embed.S'
     es.write_text(re.sub(r'\.incbin "([^"]*)"', lambda m: '.incbin "' + m.group(1).replace('\\', '/') + '"', es.read_text(encoding='utf-8')), encoding='utf-8')   # assembler strings take \ as an escape
