@@ -658,7 +658,14 @@ jobs:
 
           $romfsExact = Join-Path $env:GAME_BUILD "extract/$env:PACKAGE_VERSION/RomFS.img"
           $romfs = if (Test-Path $romfsExact) { Get-Item $romfsExact } else { Get-ChildItem $env:GAME_BUILD -Filter "RomFS.img" -File -Recurse | Sort-Object LastWriteTime -Descending | Select-Object -First 1 }
-          if ($romfs) { Copy-Item $romfs.FullName (Join-Path $out "$env:OUTPUT_NAME-RomFS.img") }
+          if ($romfs -and $env:OUTPUT_MODE -ne "ipa-only") { Copy-Item $romfs.FullName (Join-Path $out "$env:OUTPUT_NAME-RomFS.img") }
+          @"
+          Install $env:OUTPUT_NAME.ipa (sign it with your usual tool), then open the app.
+          It was built small: tap "Import game data" and pick $env:OUTPUT_NAME-RomFS.img
+          from this artifact. The image name can stay as it is; no data folder is needed.
+          Or copy the .img into the app's folder in the Files app (On My iPhone/iPad > the app),
+          then fully close and reopen the app. The launcher appears, then press Play.
+          "@ | Set-Content -Encoding utf8 (Join-Path $out "INSTALL.txt")
 
           if ($env:OUTPUT_MODE -eq "ipa-only") {
             Remove-Item (Join-Path $out "$env:OUTPUT_NAME-RomFS.img") -Force -ErrorAction SilentlyContinue
@@ -714,6 +721,7 @@ jobs:
           path: |
             ${{ runner.temp }}/output/*.ipa
             ${{ runner.temp }}/output/*.img
+            ${{ runner.temp }}/output/INSTALL.txt
           if-no-files-found: ignore
           compression-level: 0
           retention-days: 30
@@ -1400,9 +1408,16 @@ jobs:
           if [ ! -f "$ROMFS_IMG" ]; then
             ROMFS_IMG=$(find "$GAME_BUILD" -type f -name "RomFS.img" -print -quit)
           fi
-          if [ -n "$ROMFS_IMG" ]; then
+          if [ -n "$ROMFS_IMG" ] && [ "$OUTPUT_MODE" != "ipa-only" ]; then
             cp "$ROMFS_IMG" "$OUT_DIR/${OUTPUT_NAME}-RomFS.img"
           fi
+          cat > "$OUT_DIR/INSTALL.txt" <<EOF
+          Install ${OUTPUT_NAME}.ipa (sign it with your usual tool), then open the app.
+          It was built small: tap "Import game data" and pick ${OUTPUT_NAME}-RomFS.img
+          from this artifact. The image name can stay as it is; no data folder is needed.
+          Or copy the .img into the app's folder in the Files app (On My iPhone/iPad > the app),
+          then fully close and reopen the app. The launcher appears, then press Play.
+          EOF
 
           case "$OUTPUT_MODE" in
             both) ;;
@@ -1466,6 +1481,7 @@ jobs:
           path: |
             ${{ runner.temp }}/output/*.ipa
             ${{ runner.temp }}/output/*.img
+            ${{ runner.temp }}/output/INSTALL.txt
           if-no-files-found: ignore
           compression-level: 0
           retention-days: 30
