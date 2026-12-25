@@ -101,6 +101,20 @@ static void *loaded_sym(const char *name) {   // caller holds g_modules_mu, or i
     for (int i = 0; i < g_nloaded; i++) { void *p = module_sym(g_loaded[i], name); if (p) return p; }
     return NULL;
 }
+// Reverse symbolication for hang dumps: the nearest defined symbol at or below a module offset, so a backtrace frame names the function
+// (Guilty Gear Strive's DT_INIT wait: sdk+0x55f124, which the offsets alone could not tell from __cxa_guard_acquire or a plain
+// WaitConditionVariable). Linear over the dynamic symbol table; dumps are rare and the tables are a few tens of thousands of entries.
+const char *dm_module_nearest_sym(module_t *m, uint64_t off, uint64_t *sym_off) {
+    const char *best = NULL; uint64_t best_off = 0;
+    if (!m || !m->symtab || !m->strtab) return NULL;
+    for (unsigned i = 1; i < m->nsym; i++) {
+        const Elf64_Sym *s = &m->symtab[i];
+        if (!s->st_shndx || !s->st_name || s->st_value > off) continue;
+        if (!best || s->st_value > best_off) { best = m->strtab + s->st_name; best_off = s->st_value; }
+    }
+    if (best && sym_off) *sym_off = best_off;
+    return best;
+}
 void *guest_sym(const char *name) {
     pthread_rwlock_rdlock(&g_modules_mu); void *p = loaded_sym(name); pthread_rwlock_unlock(&g_modules_mu);
     return p;

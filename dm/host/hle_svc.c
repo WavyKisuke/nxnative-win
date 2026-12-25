@@ -308,9 +308,34 @@ static void guest_caller(const uint64_t *r, char *buf, size_t n, uint64_t *via) 
     if (m) snprintf(buf, n, "%s+%#llx", m->name, (unsigned long long)(lr - (uint64_t)(uintptr_t)m->base));
     else snprintf(buf, n, "%#llx", (unsigned long long)lr);
 }
+#define STDALLOC_LATER 0x10000000ull   // address space left for regions made after a capped one (region_ask / stdalloc_init)
 static void region_ask(uint64_t *r, int param) {
     (void)param;
-    t_rgn_size = r[2]; guest_caller(r, t_rgn_who, sizeof t_rgn_who, &t_rgn_via);
+    guest_caller(r, t_rgn_who, sizeof t_rgn_who, &t_rgn_via);
+    // A request larger than the whole alias region can only fail here (the Switch's is 64 GB, an iPhone's about 4.4 GB). With the profile's
+    // region_cap (or DM_REGION_CAP=1 in env.txt) it is given the room instead, as StandardAllocator::Initialize is below: the alias region less
+    // the regions already made (at least the SDK's 62 MB node area) and 256 MB for regions made later, in 32 MB steps. Guilty Gear Strive
+    // (Unreal Engine 4, SDK 14.3): its nninitStartup reserves the engine region only when -SwitchVirtualAddressSpaceSize= is absent (the Pikmin 4
+    // trap, docs/reference/memory.md), so the profile's game_args cap left the region base 0, no [mem] address region line was logged, and the
+    // first allocator use in main's static constructors (init_array[13]) parked in a condition-variable wait (svc 0x1C, lock sdk+0xdb807c,
+    // tag = pre-word = 0x1001, timeout -1: a legit wait whose predicate was never set up). Without the argument the default 62 GB request
+    // reaches this gate and is shrunk to fit. Off by default: an allocator that places by fixed offsets in its region (Super Smash Bros.
+    // Ultimate's page allocator) would rather fail than shrink, so only a profile that asks for it gets it.
+    if ((DM_GAME_REGION_CAP || getenv("DM_REGION_CAP")) && r[2] > 0x10000000ull) {
+        mem_init();
+        uint64_t reach = 0x3e00000;
+        pthread_mutex_lock(&g_rgn_lock);
+        for (int i = 0; i < g_nrgn; i++) if (g_rgn[i].off + g_rgn[i].size > reach) reach = g_rgn[i].off + g_rgn[i].size;
+        pthread_mutex_unlock(&g_rgn_lock);
+        uint64_t room = g_alias_cap > reach + STDALLOC_LATER ? (g_alias_cap - reach - STDALLOC_LATER) & ~0x1ffffffull : 0;
+        if (room && r[2] > room) {
+            LOG("[mem] AllocateAddressRegion(%.2f GB) returning to %s: %.2f GB of address space, what the alias region has room for (region_cap)",
+                r[2] / 1073741824.0, t_rgn_who, room / 1073741824.0);
+            r[2] = room;
+        }
+    }
+    t_rgn_size = r[2];
+    if (t_rgn_size >= 0x10000000) LOG("[mem] address region ask %.2f GB, returning to %s", t_rgn_size / 1073741824.0, t_rgn_who);
 }
 static void region_got(uint64_t *r, int param) {
     mem_init();
@@ -341,7 +366,6 @@ static void region_free(uint64_t *r, int param) {
 // instead: the alias region less the regions already made (at least the SDK's 62 MB node area) and 256 MB for regions made later, in 32 MB steps; the profile key stdalloc_cap sets
 // it instead (Absolum's .NET garbage collector takes 1.5 GB after it). The SDK lays the region out from that size, so it holds; the pool, not the region, bounds what the heap
 // can map. A workaround for the iPhone's address space, not the game: with room for the request (a Switch-sized DM_ALIAS_SIZE) nothing changes. Found by symbol in every sdk
-#define STDALLOC_LATER 0x10000000ull
 static void stdalloc_init(uint64_t *r, int param) {
     (void)param;
     if (r[1]) return;   // a heap over memory the game passes in: no address region

@@ -608,14 +608,19 @@ static void thr_bt(thr_t *t) {
                 for (int r = 0; r < 128; r += 8) fprintf(stderr, "[dm]   %#x stack sp+%#05x: %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n", t->handle, r * 8,
                         stk[r], stk[r + 1], stk[r + 2], stk[r + 3], stk[r + 4], stk[r + 5], stk[r + 6], stk[r + 7]); }
         char line[1024]; int p = snprintf(line, sizeof line, "[dm]   %#x backtrace:", t->handle), nf = 0;
+        uint64_t frames[20]; module_t *fmod[20];
         for (int k = 0; k < 64 && fp && nf < 20 && p < (int)sizeof line - 40; k++) {
             module_t *m = module_of((void *)lr);
-            if (m) { p += snprintf(line + p, sizeof line - p, " %s+%#llx", m->name, lr - (uint64_t)m->base); nf++; }
+            if (m) { p += snprintf(line + p, sizeof line - p, " %s+%#llx", m->name, lr - (uint64_t)m->base); frames[nf] = lr - (uint64_t)m->base; fmod[nf] = m; nf++; }
             uint64_t fr[2]; vm_size_t g2 = 0;
             if (vm_read_overwrite(mach_task_self(), fp, 16, (vm_address_t)fr, &g2) || g2 != 16 || fr[0] <= fp) break;
             fp = fr[0]; lr = fr[1];
         }
         fprintf(stderr, "%s\n", line);
+        // The same frames named by their nearest defined symbol (loader.c dm_module_nearest_sym): offsets alone cannot tell a
+        // __cxa_guard_acquire wait from a plain WaitConditionVariable (Guilty Gear Strive's DT_INIT hang, sdk+0x55f124)
+        for (int k = 0; k < nf; k++) { uint64_t so = 0; const char *sn = dm_module_nearest_sym(fmod[k], frames[k], &so);
+            if (sn) fprintf(stderr, "[dm]   %#x   %s+%#llx = %s+%#llx\n", t->handle, fmod[k]->name, (unsigned long long)frames[k], sn, (unsigned long long)(frames[k] - so)); }
     }
     thread_resume(t->mport);
 }
