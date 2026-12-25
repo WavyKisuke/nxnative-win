@@ -1659,6 +1659,10 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
     return key and package_key(pkg)
 
 
+def _dir_time(d):   # when a folder appeared: st_birthtime on macOS/Windows, st_mtime on Linux (no st_birthtime there)
+    st = d.stat(); return getattr(st, 'st_birthtime', st.st_mtime)
+
+
 class ShaderWatch:
     """Progress of dmsh_build.py, read from the files it writes (it prints nothing until it ends). It works in three phases:
     the cache check (a hit restores <key>_b.json into the library directory b-<chain>/: the iOS one, or the Mac's for a Mac-only build; a miss writes <key>.bin into its temporary folder dmsh_* under WORK),
@@ -1689,7 +1693,7 @@ class ShaderWatch:
 
     def __call__(self):
         if not self.w:   # dmsh_build.py's temporary folder: the dmsh_* under WORK made since it started
-            self.w = max((d for d in self.tmp.glob('dmsh_*') if d.stat().st_birthtime >= self.t0 - 2), key=lambda d: d.stat().st_birthtime, default=None)
+            self.w = max((d for d in self.tmp.glob('dmsh_*') if _dir_time(d) >= self.t0 - 2), key=_dir_time, default=None)
         try: ext = collections.Counter(os.path.splitext(x)[1] for x in os.listdir(self.w)) if self.w else collections.Counter()
         except OSError: ext = collections.Counter()
         if self.t1 is None:
