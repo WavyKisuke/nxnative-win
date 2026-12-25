@@ -72,7 +72,7 @@ HLE_FORCE("_ZN2nn2ro10LoadModuleEPNS0_6ModuleEPKvPvmi", "load an NRO rewritten o
     if (rm) { rm->module = m; rm->state = 1; rm->image = image; rm->buffer = buf; }
     pthread_mutex_unlock(&g_ro_mu);
     LOG("ro::LoadModule %s (SHA-256 %s…, %u bytes, buffer %#zx, bind %s): init %s", m->name, hx, n, size, flag & 1 ? "now" : "lazy", m->init ? "called" : "none");
-    if (m->init) ((void (*)(void))(m->base + m->init))();   // as RoModule::CallInit: the module's _init (registers it and runs its init_array)
+    dm_run_dt_init(m);   // as RoModule::CallInit: the module's _init (registers it and runs its init_array), with DT_INIT progress logging
     return 0;
 }
 

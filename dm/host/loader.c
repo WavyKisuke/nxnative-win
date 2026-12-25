@@ -397,7 +397,7 @@ static void preload_nros(const char *dir, FILE *f) {
         g_nmod++;
     }
     fclose(f);
-    LOG("NRO: %d modules mapped (%s), loaded when the game asks; initialized data %.1f MB, snapshotted on first load", g_nmod - n0, path, data / 1048576.0);
+    LOG("NRO: %d modules mapped, %d refused (online SDK, not loaded; the game plays offline) (%s), loaded when the game asks; initialized data %.1f MB, snapshotted on first load", g_nmod - n0, g_nrefused, path, data / 1048576.0);
 }
 
 module_t *nro_find(const uint8_t sha256[32]) {
@@ -625,13 +625,46 @@ void load_modules(const char *dir, const char **names, int n) {
                              tm / 1e6, tp / 1e6, tg / 1e6, tr / 1e6, (now_ns() - t0) / 1e6);
 }
 
+// DT_INIT progress: a module's _init runs its whole init_array (Guilty Gear main: 783 constructors) with nothing logged in between, so a
+// constructor that waits (on a stubbed import, a lock, a service) is a black screen and a log that just stops. A watchdog thread logs
+// that the module is still initializing and dumps the guest threads (svc_thread_dump: pc/backtrace per thread, which names the
+// constructor offset) first after DM_DT_INIT_WATCH seconds (default 5; 0 = off), then every 30 s. The dump suspends the other guest
+// threads briefly, as the crash watchdog's does; it never kills the process.
+typedef struct { module_t *m; _Atomic int done; uint64_t t0; int first; } dt_init_watch;
+static void *dt_init_watch_main(void *arg) {
+    dt_init_watch *w = arg;
+    int next = w->first;
+    while (!w->done) {
+        struct timespec ts = {0, 200000000}; nanosleep(&ts, NULL);   // poll: joining must not wait out a whole interval after a fast init
+        if (w->done) break;
+        double el = (now_ns() - w->t0) / 1e9;
+        if (el >= next) {
+            LOG("[RED] %s: still in DT_INIT after %.0f s (init_array %llu entries): a global constructor has not returned; guest threads:", w->m->name, el, w->m->init_arraysz / 8);
+            void svc_thread_dump(void); svc_thread_dump();
+            next = (int)el + 30;
+        }
+    }
+    return NULL;
+}
+void dm_run_dt_init(module_t *m) {
+    if (!m->init) return;
+    LOG("%s: DT_INIT +%#llx (init_array %llu entries)", m->name, m->init, m->init_arraysz / 8);
+    const char *e = getenv("DM_DT_INIT_WATCH");
+    int first = e ? atoi(e) : 5;
+    dt_init_watch w = {m, 0, now_ns(), first};
+    pthread_t th; int watching = first > 0 && !pthread_create(&th, NULL, dt_init_watch_main, &w);
+    ((void (*)(void))(m->base + m->init))();
+    w.done = 1;
+    if (watching) pthread_join(th, NULL);
+    LOG("%s: DT_INIT done in %.1f ms", m->name, (now_ns() - w.t0) / 1e6);
+}
+
 // Plays the role of rtld's InitModules (rtld+0x830): call each module's DT_INIT in forward order of the load list.
 // The timing is decided by nn::init::Start: after nninitStartup and _init_libc2, before nnMain (the 4th argument callback of Start).
 void run_module_inits(void) {
     for (int i = 0; i < g_nmod; i++) {
         module_t *m = &g_mod[i];
         if (!m->init || m->nro) continue;   // an NRO's init runs when the game loads it (hle_ro.c)
-        LOG("%s: DT_INIT +%#llx (init_array %llu entries)", m->name, m->init, m->init_arraysz / 8);
-        ((void (*)(void))(m->base + m->init))();
+        dm_run_dt_init(m);
     }
 }
