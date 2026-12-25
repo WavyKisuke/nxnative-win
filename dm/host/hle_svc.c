@@ -410,8 +410,55 @@ static void *regions_thread(void *arg) {
 }
 
 int svc_thread(int num, uint64_t *regs);   // hle_thread.c: thread and synchronization kind
+uint32_t thr_cur_handle(void);             // hle_thread.c: the calling guest thread's handle (0 = host thread)
 
+// SVC history ring: the last 1024 SVCs (number, x0-x3, call site, thread, result; for the synchronization SVCs also the
+// lock/value word as it was on entry), kept in memory and printed only by dm_svc_history_dump (the thread dump on a hang or
+// crash), so a boot that stops before nnMain shows every SVC it issued -- Guilty Gear Strive's main DT_INIT wait is the
+// 49th SVC of its boot, and what came before it (a thread created or not, a lock taken, a port connected) is the
+// difference between a self-deadlock and waiting for a signal nobody sends. Recording is a relaxed atomic increment and
+// plain stores; a dump racing a running thread may read a slot mid-write, which the sequence number in each line exposes.
+#define SVC_HIST_N 1024
+typedef struct { _Atomic uint64_t seq; int num; uint32_t thr; uint64_t x[4], orig, pre, res; _Atomic int done; } svc_hist_t;
+static svc_hist_t g_svc_hist[SVC_HIST_N];
+static _Atomic uint64_t g_svc_seq;
+static uint64_t svc_hist_pre(int num, uint64_t *regs) {
+    uint64_t a = num == 0x1a ? regs[1] : (num == 0x1b || num == 0x1c || num == 0x34) ? regs[0] : 0;
+    uint32_t w = 0; vm_size_t g = 0;
+    if (!a || vm_read_overwrite(mach_task_self(), a, 4, (vm_address_t)&w, &g) || g != 4) return ~0ull;
+    return w;
+}
+void dm_svc_history_dump(void) {
+    static uint64_t dumped; uint64_t total = atomic_load(&g_svc_seq);
+    if (total == dumped) return;   // the DT_INIT watchdog dumps every 30 s; the history only repeats itself until an SVC lands
+    dumped = total;
+    uint64_t from = total > 256 ? total - 256 : 0;
+    fprintf(stderr, "[dm] svc history: %llu issued, last %llu (seq svc thr x0 x1 x2 x3 callsite pre-word -> result):\n",
+            (unsigned long long)total, (unsigned long long)(total - from));
+    for (uint64_t s = from; s < total; s++) {
+        svc_hist_t *e = &g_svc_hist[s % SVC_HIST_N];
+        if (atomic_load(&e->seq) != s + 1) { fprintf(stderr, "[dm]   #%llu (overwritten)\n", (unsigned long long)s); continue; }
+        module_t *m = module_of((void *)e->orig);
+        char pre[24] = ""; if (e->pre != ~0ull) snprintf(pre, sizeof pre, " pre=%#llx", (unsigned long long)e->pre);
+        fprintf(stderr, "[dm]   #%llu svc %#x thr %#x x0=%#llx x1=%#llx x2=%#llx x3=%#llx %s+%#llx%s -> %s%#llx\n",
+                (unsigned long long)s, e->num, e->thr,
+                (unsigned long long)e->x[0], (unsigned long long)e->x[1], (unsigned long long)e->x[2], (unsigned long long)e->x[3],
+                m ? m->name : "?", m ? e->orig - (uint64_t)m->base : e->orig, pre,
+                atomic_load(&e->done) ? "" : "still in svc, result pending ", (unsigned long long)e->res);
+    }
+}
+static uint64_t svc_dispatch_inner(int num, uint64_t *regs, uint64_t orig_addr);
 uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
+    uint64_t s = atomic_fetch_add(&g_svc_seq, 1);
+    svc_hist_t *e = &g_svc_hist[s % SVC_HIST_N];
+    e->num = num; e->thr = thr_cur_handle(); e->orig = orig_addr; e->pre = svc_hist_pre(num, regs); e->res = 0;
+    for (int i = 0; i < 4; i++) e->x[i] = regs[i];
+    atomic_store(&e->done, 0); atomic_store(&e->seq, s + 1);
+    uint64_t r = svc_dispatch_inner(num, regs, orig_addr);
+    e->res = regs[0]; atomic_store(&e->done, 1);
+    return r;
+}
+static uint64_t svc_dispatch_inner(int num, uint64_t *regs, uint64_t orig_addr) {
     { void hlecount_svc(int); hlecount_svc(num); }   // DM_HLECOUNT: svc counts by number
     mem_init();
     if (svc_thread(num, regs)) return regs[0];

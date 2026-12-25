@@ -633,7 +633,7 @@ void load_modules(const char *dir, const char **names, int n) {
 typedef struct { module_t *m; _Atomic int done; uint64_t t0; int first; } dt_init_watch;
 static void *dt_init_watch_main(void *arg) {
     dt_init_watch *w = arg;
-    int next = w->first;
+    int next = w->first, dumped_entries = 0;
     while (!w->done) {
         struct timespec ts = {0, 200000000}; nanosleep(&ts, NULL);   // poll: joining must not wait out a whole interval after a fast init
         if (w->done) break;
@@ -641,6 +641,20 @@ static void *dt_init_watch_main(void *arg) {
         if (el >= next) {
             LOG("[RED] %s: still in DT_INIT after %.0f s (init_array %llu entries): a global constructor has not returned; guest threads:", w->m->name, el, w->m->init_arraysz / 8);
             void svc_thread_dump(void); svc_thread_dump();
+            if (!dumped_entries++ && w->m->init_array) {
+                // The entry offsets, once: the backtrace's constructor frame (Guilty Gear main+0x80b0a8) then matches the
+                // nearest entry at or below it, naming which of the 783 constructors waits and how far through the array
+                // the boot got -- the _init loop itself logs nothing between entries.
+                uint64_t n = w->m->init_arraysz / 8; const uint64_t *ia = (const uint64_t *)(w->m->base + w->m->init_array);
+                for (uint64_t i = 0; i < n; i += 8) {
+                    char line[256]; int p = snprintf(line, sizeof line, "[dm] %s init_array[%llu..]:", w->m->name, (unsigned long long)i);
+                    for (uint64_t k = i; k < n && k < i + 8; k++) {
+                        uint64_t off = ia[k] - (uint64_t)w->m->base;
+                        p += snprintf(line + p, sizeof line - p, " %#llx", (unsigned long long)(off < w->m->size ? off : ia[k]));
+                    }
+                    fprintf(stderr, "%s\n", line);
+                }
+            }
             next = (int)el + 30;
         }
     }
@@ -661,10 +675,11 @@ void dm_run_dt_init(module_t *m) {
 
 // Plays the role of rtld's InitModules (rtld+0x830): call each module's DT_INIT. The order is reverse of the load list:
 // modules later in the list are the ones the earlier ones depend on, so the sdk module's DT_INIT, which constructs the
-// libc++ globals (std::cout and friends), runs before main's static initializers, which already use them. Forward order
-// hung Guilty Gear Strive in main's DT_INIT: a constructor (main+0x80b0a8) reached a condition-variable wait on a
-// zeroed sdk global (sdk+0xdb807c, svc 0x1C, the only guest thread) that only the sdk module's own initialization
-// could satisfy, and that had not run yet.
+// libc++ globals (std::cout and friends), runs before main's static initializers, which already use them (upstream
+// acd6bd0, found on Little Busters!). Guilty Gear Strive hangs in main's DT_INIT either way: with sdk and subsdk0
+// initialized first (run #22, 2026-12-25) a constructor (main+0x80b0a8) still parks in a condition-variable wait
+// (svc 0x1C, lock sdk+0xdb807c, the only guest thread, no stub called), so what it waits for is not the sdk module's
+// own initialization; the SVC history and init_array dump above are there to name it.
 // The timing is decided by nn::init::Start: after nninitStartup and _init_libc2, before nnMain (the 4th argument callback of Start).
 void run_module_inits(void) {
     for (int i = g_nmod - 1; i >= 0; i--) {

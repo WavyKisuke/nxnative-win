@@ -663,6 +663,7 @@ void svc_thread_dump(void) {
                 fprintf(stderr, "%s\n", sl); } }
         thr_bt(t);
     }
+    { void dm_svc_history_dump(void); dm_svc_history_dump(); }   // hle_svc.c: the last SVCs issued, with results (a boot hang's whole SVC trace)
     // Threads created by the host itself (graphics present, audio, movie decoding, etc.): not in the guest thread table, enumerated as mach threads, the first 12 frames symbolized with dladdr
     thread_act_array_t ths; mach_msg_type_number_t nth = 0;
     if (task_threads(mach_task_self(), &ths, &nth) == KERN_SUCCESS) {
