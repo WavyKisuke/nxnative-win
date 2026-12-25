@@ -343,16 +343,19 @@ jobs:
           Get-ChildItem $out | Select-Object Name,Length | Format-Table -AutoSize
 
       # Save even when the build failed after compiling some shaders: the
-      # CAS publishes per shader, so partial progress is reusable. Skipped
-      # on an exact key hit (nothing new to store).
+      # CAS publishes per shader (atomic rename), so partial progress is
+      # reusable. On an exact key hit the primary key already exists and
+      # caches are immutable, so save under a run-suffixed key instead:
+      # restore-keys prefix matching picks it up next run, preserving any
+      # shaders compiled this run that the restored cache lacked.
       - name: Save compiled shader cache
-        if: always() && steps.shader-cache.outcome == 'success' && steps.shader-cache.outputs.cache-hit != 'true'
+        if: always() && steps.shader-cache.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: |
             ${{ runner.temp }}/prepared/stage/*_build/shader/cache
             ${{ runner.temp }}/prepared/stage/*_build/shader/ios
-          key: ${{ steps.shader-cache.outputs.cache-primary-key }}
+          key: ${{ steps.shader-cache.outputs.cache-primary-key }}${{ steps.shader-cache.outputs.cache-hit == 'true' && format('-run{0}', github.run_id) || '' }}
 
       # Collect RomFS even if the build failed before its copy step, so
       # the .img uploads whenever staging produced one. Never fails.
@@ -729,16 +732,19 @@ jobs:
           ls -lh "$OUT_DIR"
 
       # Save even when the build failed after compiling some shaders: the
-      # CAS publishes per shader, so partial progress is reusable. Skipped
-      # on an exact key hit (nothing new to store).
+      # CAS publishes per shader (atomic rename), so partial progress is
+      # reusable. On an exact key hit the primary key already exists and
+      # caches are immutable, so save under a run-suffixed key instead:
+      # restore-keys prefix matching picks it up next run, preserving any
+      # shaders compiled this run that the restored cache lacked.
       - name: Save compiled shader cache
-        if: always() && steps.shader-cache.outcome == 'success' && steps.shader-cache.outputs.cache-hit != 'true'
+        if: always() && steps.shader-cache.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: |
             ${{ runner.temp }}/prepared/stage/*_build/shader/cache
             ${{ runner.temp }}/prepared/stage/*_build/shader/ios
-          key: ${{ steps.shader-cache.outputs.cache-primary-key }}
+          key: ${{ steps.shader-cache.outputs.cache-primary-key }}${{ steps.shader-cache.outputs.cache-hit == 'true' && format('-run{0}', github.run_id) || '' }}
 
       # Collect RomFS even if the build failed before its copy step, so
       # the .img uploads whenever staging produced one. Never fails.
