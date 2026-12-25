@@ -6,7 +6,8 @@
 #   actool (asset catalog)  → loose PNG icons named in CFBundleIcons (Pillow scales the game's icon.jpg)
 #   sips / plutil           → Pillow / plistlib
 #   make -n -B dmhost       → the source list of dm/host/Makefile, reproduced in host_sources() (checked against the Makefile text so an upstream change is noticed)
-# Inputs: the same environment as build_ipa.sh (GAME, W, PATCHED, ROMFS, MSL_IOS, AOC, GFXAPI, DM_DISPLAY_NAME, DM_APP_VERSION, DM_BUNDLE_ID, DM_SHOW_FPS, DM_LANG, DM_ENV_FILE, DM_ICON, STD_FONT).
+# Inputs: the same environment as build_ipa.sh (GAME, W, PATCHED, ROMFS, MSL_IOS, AOC, GFXAPI, DM_DISPLAY_NAME, DM_APP_VERSION, DM_BUNDLE_ID, DM_SHOW_FPS, DM_LANG, DM_ENV_FILE, DM_ICON, STD_FONT,
+# DM_COPY_ROMFS: NO leaves the game files out of the IPA, as build_ipa.sh does for --romfs separate, and packs romfs.id for a RomFS image instead).
 # Usage: win/build_app.py [output.ipa]   (--prepare-xcode is a Mac-only mode)
 # It never signs: the sideloading tool (Sideloadly, AltStore, ...) signs the IPA, as with the upstream build.
 import concurrent.futures as cf, hashlib, json, os, plistlib, re, shutil, subprocess, sys, time
@@ -21,6 +22,7 @@ IOS = DM / 'ios'
 HOST = DM / 'host'
 sys.path.insert(0, str(DM / 'tools'))
 import romfs as rfs   # the RomFS as a folder or as one DMROMFS1 image (nx_extract --romfs-image), read alike
+import romfs_image as rimg   # the identity line a separate build packs as romfs.id (dm/host/romfs_identity.h)
 
 
 def t(msg): print(f'[{time.strftime("%H:%M:%S")}] {msg}', flush=True)
@@ -252,6 +254,23 @@ def split_data(data, parts, stamp, name, skip_suffix=()):
     return count, size
 
 
+def romfs_maps(copy_romfs, romfs, image, identity_path, game, version, pkg):
+    """The pack_ipa maps for the game files, as build_ipa.sh makes them. DM_COPY_ROMFS=NO (--romfs separate) leaves them out of the IPA: the app takes
+    Documents/romfs.img, and for a RomFS image the IPA carries only romfs.id, the image's identity (size + index hash), so main.m accepts only that image.
+    A RomFS folder has no image to name yet, so such a build carries no identity and accepts any complete image. The shader libraries are not game
+    files: they stay in the IPA either way (unlike --split-data, which moves them to the data folder too)."""
+    if copy_romfs != 'NO':
+        return [f'Payload/DmIOS.app/romfs.img={romfs}' if image else f'Payload/DmIOS.app/romfs={romfs}']   # main.m romfs_locate opens <App>/romfs.img (build_ipa.sh)
+    t('no game files in the IPA (DM_COPY_ROMFS=NO): the app takes Documents/romfs.img')
+    if not image: return []
+    try: line = rimg.identity(romfs, game, version, pkg)
+    except (OSError, ValueError) as e: die(f'identity of {romfs}: {e}')
+    identity_path = Path(identity_path); identity_path.parent.mkdir(parents=True, exist_ok=True)
+    identity_path.write_text(line + '\n', encoding='utf-8')
+    t(f'game files identity: {line}')
+    return [f'Payload/DmIOS.app/romfs.id={identity_path}']
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == '--prepare-xcode': die('--prepare-xcode makes an Xcode project: it needs a Mac (this Windows build packs the IPA directly)')
     env = os.environ
@@ -288,6 +307,8 @@ def main():
     if not (romfs / marker).exists(): die(f'no RomFS at {romfs} (missing {marker})')
     if image and env.get('NXW_MODS_ROMFS'): die('mods\' RomFS folders are laid over a RomFS folder, and this extraction is one RomFS image (RomFS.img)')
     if image and env.get('NXW_SPLIT_DATA', '') not in ('', '0'): die('a split build copies the RomFS as a folder, and this extraction is one RomFS image (RomFS.img): build without --split-data')
+    if env.get('DM_COPY_ROMFS') == 'NO' and env.get('NXW_SPLIT_DATA', '') not in ('', '0'):
+        die('--romfs separate (DM_COPY_ROMFS=NO) and --split-data are two different splits: separate keeps the shader libraries in the IPA and takes Documents/romfs.img, split-data moves game files and shaders to a data folder: use one')
     if env.get('NXW_MODS_ROMFS'):   # mods' RomFS folders (win/mods.py): hard links of the game's files with the mods' laid over them
         import mods
         romfs = mods.overlay_romfs(romfs, env['NXW_MODS_ROMFS'].split(os.pathsep), w / 'build/romfs_mods', log=t)
@@ -414,12 +435,12 @@ def main():
         split_data(data, {'romfs': romfs, f'msl/{msldir}': msl_ios / msldir, **({'aoc': aoc} if has_aoc else {})},
                    f'game\t{game}\nbundle_id\t{bundle_id}\nversion\t{version}\nchain\t{v}\ngfx\t{gfx}\n', name, skip_suffix=('_bp.metallib',) if skip_bp else ())
     else:
-        maps.append(f'Payload/DmIOS.app/msl/{msldir}={msl_ios / msldir}')
+        maps.append(f'Payload/DmIOS.app/msl/{msldir}={msl_ios / msldir}')   # shaders stay in the IPA also when the game files are separate
         if has_aoc: maps.append(f'Payload/DmIOS.app/aoc={aoc}')
-        maps.append(f'Payload/DmIOS.app/romfs.img={romfs}' if image else f'Payload/DmIOS.app/romfs={romfs}')   # main.m romfs_locate opens <App>/romfs.img (build_ipa.sh)
+        maps += romfs_maps(env.get('DM_COPY_ROMFS', 'YES'), romfs, image, base / 'romfs.id', game, version, env.get('PKG') or pkg)
     t('pack IPA (already-compressed game files stored, everything else deflated)')
     r = subprocess.run([sys.executable, str(IOS / 'tools/pack_ipa.py'), str(out_ipa), '--store', ':'.join(gp('zip_store').split(':')),
-                        '--exec', 'Payload/DmIOS.app/DmIOS', '--skip', 'Payload/DmIOS.app/msl', '--skip', 'Payload/DmIOS.app/aoc', '--skip', 'Payload/DmIOS.app/romfs', '--skip', 'Payload/DmIOS.app/romfs.img',
+                        '--exec', 'Payload/DmIOS.app/DmIOS', '--skip', 'Payload/DmIOS.app/msl', '--skip', 'Payload/DmIOS.app/aoc', '--skip', 'Payload/DmIOS.app/romfs', '--skip', 'Payload/DmIOS.app/romfs.img', '--skip', 'Payload/DmIOS.app/romfs.id',
                         '--skip', 'Payload/DmIOS.app/pso', *(['--skip-suffix', '_bp.metallib'] if skip_bp else []), *maps])
     if r.returncode: die('pack_ipa')
     sz = out_ipa.stat().st_size; t(f'done: {out_ipa} ({sz / 2**30:.1f} GB)' if sz >= 2**30 else f'done: {out_ipa} ({sz / 2**20:.1f} MB)')
