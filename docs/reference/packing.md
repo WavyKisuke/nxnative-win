@@ -23,6 +23,13 @@
 - **Fix:** `build_app.pick_mcpu` probes the clang with a syntax-only compile and takes the newest of apple-a18 down to apple-a12 that it accepts, logging the fallback; `NXW_MCPU` overrides. The Mac/Xcode build is unchanged. The same run's artifact upload also died with `Maximum call stack size exceeded`: the diagnostics path `stage/**/logs/**` made upload-artifact walk the whole stage tree (60k shader files). The workflows now upload the IPA/RomFS (`compression-level: 0`, they are already compressed) separately from diagnostics named by explicit small paths (`*_build/logs/*.log`, profile tables), with no recursive glob over the stage tree.
 - **Found on:** [Guilty Gear Strive](../../dm/games/0100AB401F136000/README.md), universal workflow run #9 (Windows, 2026-12-24): all 60,378 shaders compiled, then 184/184 host files rejected and the upload step overflowed. Applies to every Windows/Linux build whose clang predates apple-a18.
 
+### The app link fails with `malformed file` / `unknown architecture` on SDK `.tbd` stubs
+
+- **Symptom:** the app build ([4/5]) compiles, then `ld64.lld` cannot load the iPhoneOS SDK's text stubs (Foundation, CoreGraphics, CoreFoundation, AVFAudio, IOKit, CoreMotion, ...): `malformed file`, `unknown architecture`, targets `[arm64e-ios, arm64e.x1-ios]`; `FAIL: link failed`, no IPA.
+- **Cause:** Xcode 27 lists a new `arm64e.x1` slice in every `.tbd` stub. Released `ld64.lld` builds that predate the name reject the whole stub instead of ignoring the unknown slice. The build links `arm64` against the `arm64e` stubs (the only slice the SDK lists for most libraries), so the x1 slice is never the one being linked; it carries the same exports for a newer CPU.
+- **Fix:** `toolchain.fix_tbd_targets` rewrites the extracted SDK's stubs, renaming `arm64e.x1-<platform>` to `arm64e-<platform>` in `targets:` lists and dropping the duplicate where both were listed (renaming, not deleting, keeps a list from going empty). `win/sdk/extract_xip.py` runs it at extraction and `win/build_app.py` runs it again before linking, so an SDK extracted before the fix also links; it is idempotent and touches only `.tbd` files. No newer LLVM is required, though one that knows `arm64e.x1` links the unrewritten stubs too.
+- **Found on:** [Guilty Gear Strive](../../dm/games/0100AB401F136000/README.md), universal workflow run #10 (Windows, 2026-12-25): 60,377/60,378 shaders compiled and the shader cache saved, then [4/5] failed at the link in 26 s. Applies to every Windows/Linux build linking against an Xcode 27 SDK with an older `ld64.lld`.
+
 ## IPA archives
 
 ### A streamed file changes size and the IPA fails its CRC check
