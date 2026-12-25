@@ -24,13 +24,17 @@ zip_store	.nro:.pak:.ttf:.metallib
 
 # ---- Memory ----
 # Unreal Engine 4 with virtual address memory (80 MB system resource): nninitStartup reserves one engine address
-# region (62 GB by default; -SwitchVirtualAddressSpaceSize= in MB, game_args below), as DRAGON QUEST XI S.
+# region (62 GB by default), as DRAGON QUEST XI S.
 # The imported survey profile carried the Mac bring-up layout (0x1028000000 / 0x1000000000, a 64 GB alias region),
 # which cannot reserve on iOS without the extended-virtual-addressing entitlement (FATAL reserve guest AS
 # 64.62 GiB, errno 12, iPhone 12 Pro Max). This is Engage's proven 5 GB block; the host also caps any oversized
-# profile to it on iOS (dm/host/guest_as.h). Whether the engine allocator needs the FMallocBinned3 host-allocator
-# cut (docs/reference/memory.md) is open until a boot reaches it.
-game_args	-SwitchVirtualAddressSpaceSize=4064
+# profile to it on iOS (dm/host/guest_as.h). No -SwitchVirtualAddressSpaceSize= game_args: this nninitStartup
+# reserves the engine region only when the argument is absent (the Pikmin 4 trap, docs/reference/memory.md), so
+# capping by argument left the region base 0, no [mem] address region was logged, and main's static constructors
+# parked in a condvar wait (run #23, init_array[13], svc 0x1C lock sdk+0xdb807c). region_cap shrinks the default
+# 62 GB AllocateAddressRegion request to the alias room at the host gate instead (hle_svc.c region_ask). Whether
+# the engine allocator also needs the FMallocBinned3 host-allocator cut is open until a boot reaches it.
+region_cap	1
 mem_reserve	0x140000000
 mem_alias	0x118000000
 mem_stack	0x10000000
