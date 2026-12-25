@@ -54,6 +54,17 @@ def _is_adrp(w, rd=None):
     return (w & 0x9F000000) == 0x90000000 and (rd is None or w & 31 == rd)
 
 
+def cut(img, off):
+    """The patch_nso cut tuple for one constructor call: (offset, original, new).
+
+    Cut original/new are image byte-order hex (as in every patches.py CUTS
+    row, e.g. nop is '1f2003d5'), not instruction-word hex: a bl encoded
+    0x97ffd204 sits in the image as bytes 04 d2 ff 97, so its original is
+    '04d2ff97'. Formatting the unpacked word ('97ffd204') fails patch_nso's
+    original-bytes assertion (Guilty Gear run #27)."""
+    return off, bytes(img[off:off + 4]).hex(), struct.pack('<I', NOP).hex()
+
+
 def find(img, text_end, ro_off, data_off):
     """(call sites, vtable, getter slot, reason) when the chain holds;
     (None, None, None, why not) otherwise. A why starting '[RED] ' means the

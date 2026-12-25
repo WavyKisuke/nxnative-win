@@ -146,7 +146,8 @@ if _ue_malloc_opted_in():
         sys.exit(f'[RED] {NAME}: ue_malloc_cut is on for this profile but the FMallocBinned3 chain did not hold: {_why}')
     UE_MALLOC = (_calls, _vt, _slot)
     for _off in _calls:
-        cuts.append((_off, f'{struct.unpack_from("<I", IMG, _off)[0]:08x}', '1f2003d5',
+        # cut original/new are image byte-order hex (ue_malloc.cut), not word hex
+        cuts.append((*ue_malloc.cut(IMG, _off),
                      'FMallocBinned3 constructor call -> nop (ue_malloc.py); host allocator vtable installed at OBS_UE_MALLOC gate on this call (hle_uemalloc.c)'))
 for off, ob, nb, why in cuts:
     ob, nb = bytes.fromhex(ob), bytes.fromhex(nb)
