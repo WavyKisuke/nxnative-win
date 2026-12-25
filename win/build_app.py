@@ -271,6 +271,18 @@ def romfs_maps(copy_romfs, romfs, image, identity_path, game, version, pkg):
     return [f'Payload/DmIOS.app/romfs.id={identity_path}']
 
 
+
+def data_help_plist(split, copy_romfs, romfs, image, out_stem, data_size):
+    """Info.plist keys for the no-game-files screen (win/ios/DataHelp.m, drawn like the launcher): a split build names its data folder, a
+    separate build (--romfs separate) flags the one RomFS image beside the IPA so the screen asks for the .img, not a romfs/msl/aoc folder
+    the artifact does not contain. data_size is that folder's/image's byte size, shown before the import starts."""
+    size = f'{data_size / 2**30:.1f} GB' if data_size >= 2**30 else f'{data_size / 2**20:.0f} MB'
+    if split and split != '0':
+        return {'NXWDataFolder': Path(split).name if split not in ('1', 'YES') else out_stem + '-data', 'NXWDataSize': size}
+    if copy_romfs == 'NO':
+        return {'NXWSeparateRomFS': True, 'NXWDataSize': size}
+    return {}
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == '--prepare-xcode': die('--prepare-xcode makes an Xcode project: it needs a Mac (this Windows build packs the IPA directly)')
     env = os.environ
@@ -412,10 +424,12 @@ def main():
         pl = info_plist(bundle_id, name, version, gp('app_category'), show_fps, lang, sdk_ver, sdk_build, icons)
         if env.get('DM_METAL_CAPTURE') == '1': pl['MetalCaptureEnabled'] = True; t('Metal frame capture: enabled (DM_METAL_CAPTURE=1)')   # the host's DM_GPU_CAPTURE switch
         sp = env.get('NXW_SPLIT_DATA', '')
-        if sp and sp != '0':   # a split build: the app's "game data needed" screen (win/ios/DataHelp.m) names the data folder and its size
-            dname = Path(sp).name if sp not in ('1', 'YES') else out_ipa.stem + '-data'
+        if sp and sp != '0':   # a split build: the import screen names the data folder and its size
             dsize = sum(n for d in (romfs, msl_ios / msldir, aoc if aoc and aoc.is_dir() else None) if d for _, _, n in list_files(d))   # listed once, reused by split_data
-            pl['NXWDataFolder'] = dname; pl['NXWDataSize'] = f'{dsize / 2**30:.1f} GB' if dsize >= 2**30 else f'{dsize / 2**20:.0f} MB'
+            pl.update(data_help_plist(sp, env.get('DM_COPY_ROMFS', 'YES'), romfs, image, out_ipa.stem, dsize))
+        elif env.get('DM_COPY_ROMFS') == 'NO':   # a separate build: the import screen asks for the RomFS image beside the IPA
+            dsize = Path(romfs).stat().st_size if image else sum(n for _, _, n in list_files(romfs))
+            pl.update(data_help_plist(sp, 'NO', romfs, image, out_ipa.stem, dsize))
         plistlib.dump(pl, f, fmt=plistlib.FMT_BINARY)
     (app / 'PkgInfo').write_bytes(b'APPL????')
 
