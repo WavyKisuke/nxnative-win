@@ -18,17 +18,25 @@
 // keep the guest's function, which calls Malloc through the vtable
 // Fixed addresses: each row runs only on the main build it was found in (AGENTS.md)
 #include "hle.h"
+#ifndef DM_GAME_UE_MALLOC_CUT
+#define DM_GAME_UE_MALLOC_CUT 0   // synthetic test profiles without the generated header row
+#endif
 #include <malloc/malloc.h>
 #include <mach/mach.h>
 #include <stdatomic.h>
 
 // Slot layouts: which slots the host fills and which do nothing (up to 6; 0 ends the list); the others keep the guest's own functions
-enum { UE5, UE4_27, UE5_6 };
+enum { UE5, UE4_27, UE5_6, UE4_24 };
 static const struct { int nslot, malloc_, try_malloc, realloc_, try_realloc, free_, quantize, get_size, nothing[6]; } k_lay[] = {
     [UE5] = { 26, 6, 7, 8, 9, 10, 11, 12, { 13, 14, 15, 19 } },      // Trim, the TLS cache setup and teardown, DumpAllocatorStats
     [UE4_27] = { 21, 3, 4, 5, 6, 7, 8, 9, { 10, 11, 12, 16 } },
     [UE5_6] = { 32, 6, 7, 8, 9, 10, 13, 14, { 15, 16, 17, 18, 19, 23 } },   // Trim, the four TLS cache calls, DumpAllocatorStats
+    [UE4_24] = { 18, 3, -1, 4, -1, 5, 6, 7, { 8, 9, 10, 14 } },   // getter slot 17; predates TryMalloc/TryRealloc (-1 = no such slot)
 };
+// Name-getter slot (fixups UE_MALLOC_SLOT, ue_malloc.py) -> layout; -1 = unknown
+static int layout_of_slot(int slot) {
+    switch (slot) { case 17: return UE4_24; case 19: return UE4_27; case 22: return UE5; case 26: return UE5_6; default: return -1; }
+}
 static const struct { const char *build, *what; int layout; uint64_t obj, vtable, cut; } k_ue[] = {
     // Octopath Traveler 0 1.0.5: the FMallocBinned3 object (main+0x68022c8, bss), its vtable (main+0x5b06f38, 26 slots), the cut constructor call (main+0x12e40, a nop after the rewrite)
     { "9fe60a212cff9b9a3656ab63d4f882e5", "Octopath Traveler 0 1.0.5", UE5, 0x68022c8, 0x5b06f38, 0x12e40 },
@@ -97,9 +105,12 @@ static const char *g_what;
 
 // Observation gate OBS_UE_MALLOC: the allocator object GCreateMalloc just made (x19), before anything calls it
 static void obj_made(uint64_t *regs, int param) {
-    (void)param;
-    *(void **)(uintptr_t)regs[19] = g_vt;
-    static int once; if (!once++) LOG("%s: Unreal's allocator (FMallocBinned3, made at run time at %#llx) runs on a host malloc zone", g_what, (unsigned long long)regs[19]);
+    // param 0: per-build gate after the cut call, object in x19. param 1: ue_malloc.py gate on the cut
+    // constructor call itself, object in x0 (the constructor's this argument, already made by the caller)
+    uint64_t obj = regs[param == 1 ? 0 : 19];
+    if (!obj) { LOG("[RED] %s: FMallocBinned3 gate with a null object (x%d)", g_what, param == 1 ? 0 : 19); return; }
+    *(void **)(uintptr_t)obj = g_vt;
+    static int once; if (!once++) LOG("%s: Unreal's allocator (FMallocBinned3, made at run time at %#llx) runs on a host malloc zone", g_what, (unsigned long long)obj);
 }
 
 // Whether [a, a + n) may be Unreal heap memory: with the host allocator installed, a range outside the guest block that the host has mapped readable and writable.
@@ -116,19 +127,42 @@ int dm_ue_heap_owns(uint64_t a, uint64_t n) {
     return at <= a && a + n <= at + sz && (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE);
 }
 
+static void fill_vt(uint8_t *b, uint64_t vtable, int L, const char *what) {
+    memcpy(g_vt, b + vtable, sizeof g_vt[0] * k_lay[L].nslot);   // the relocated vtable: the trivial slots stay the guest's
+    g_vt[k_lay[L].malloc_] = (void *)m_Malloc;
+    if (k_lay[L].try_malloc >= 0) g_vt[k_lay[L].try_malloc] = (void *)m_TryMalloc;
+    g_vt[k_lay[L].realloc_] = (void *)m_Realloc;
+    if (k_lay[L].try_realloc >= 0) g_vt[k_lay[L].try_realloc] = (void *)m_TryRealloc;
+    g_vt[k_lay[L].free_] = (void *)m_Free;
+    g_vt[k_lay[L].quantize] = (void *)m_QuantizeSize; g_vt[k_lay[L].get_size] = (void *)m_GetAllocationSize;
+    for (int s = 0; s < 6 && k_lay[L].nothing[s]; s++) g_vt[k_lay[L].nothing[s]] = (void *)m_Nothing;
+    g_zone = malloc_create_zone(0, 0); malloc_set_zone_name(g_zone, "guest Unreal heap"); g_what = what;
+}
+
 // Called once the modules are loaded and relocated, before any guest code runs
 void dm_ue_malloc_install(void) {
+#if DM_GAME_UE_MALLOC_CUT
+    // Profile opted in (game.tsv ue_malloc_cut): the rewriter found FMallocBinned3 without fixed addresses
+    // (dm/tools/ue_malloc.py), cut its constructor calls, gated each cut call (x0 = object), and named the
+    // vtable + getter slot in fixups.tsv. No k_ue row is needed or used for this game.
+    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
+        int L = layout_of_slot(g_mod[i].ue_malloc_slot);
+        if (!g_mod[i].ue_malloc_vt || L < 0) { LOG("[RED] %s: ue_malloc_cut is on but main was rewritten without UE_MALLOC_VT/SLOT (vt %#llx slot %d): Unreal's own FMallocBinned3 runs", DM_GAME_NAME, (unsigned long long)g_mod[i].ue_malloc_vt, g_mod[i].ue_malloc_slot); return; }
+        if (!gate_obs_present(OBS_UE_MALLOC)) { LOG("[RED] %s: main is rewritten without the allocator gate: the allocator would have no vtable", DM_GAME_NAME); return; }
+        fill_vt(g_mod[i].base, g_mod[i].ue_malloc_vt, L, DM_GAME_NAME);
+        gate_obs_set(OBS_UE_MALLOC, obj_made);
+        LOG("%s: FMallocBinned3 constructor cut by ue_malloc.py (vtable main+%#llx, getter slot %d); host allocator installs at the gate", DM_GAME_NAME, (unsigned long long)g_mod[i].ue_malloc_vt, g_mod[i].ue_malloc_slot);
+        return;
+    }
+    LOG("[RED] %s: ue_malloc_cut is on but no main module is loaded", DM_GAME_NAME);
+    return;
+#endif
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main"))
         for (int k = 0; k < (int)(sizeof k_ue / sizeof k_ue[0]); k++) if (!strcmp(g_mod[i].build_id, k_ue[k].build)) {
             uint8_t *b = g_mod[i].base; int L = k_ue[k].layout;
             if (*(uint32_t *)(b + k_ue[k].cut) != 0xd503201f) { LOG("[RED] %s: main is rewritten without the allocator cut (its patches.py): Unreal's own FMallocBinned3 runs", k_ue[k].what); return; }
             if (!k_ue[k].obj && !gate_obs_present(OBS_UE_MALLOC)) { LOG("[RED] %s: main is rewritten without the allocator gate (OBS of its patches.py): the allocator would have no vtable", k_ue[k].what); return; }
-            memcpy(g_vt, b + k_ue[k].vtable, sizeof g_vt[0] * k_lay[L].nslot);   // the relocated vtable: the trivial slots stay the guest's
-            g_vt[k_lay[L].malloc_] = (void *)m_Malloc; g_vt[k_lay[L].try_malloc] = (void *)m_TryMalloc; g_vt[k_lay[L].realloc_] = (void *)m_Realloc;
-            g_vt[k_lay[L].try_realloc] = (void *)m_TryRealloc; g_vt[k_lay[L].free_] = (void *)m_Free;
-            g_vt[k_lay[L].quantize] = (void *)m_QuantizeSize; g_vt[k_lay[L].get_size] = (void *)m_GetAllocationSize;
-            for (int s = 0; s < 6 && k_lay[L].nothing[s]; s++) g_vt[k_lay[L].nothing[s]] = (void *)m_Nothing;
-            g_zone = malloc_create_zone(0, 0); malloc_set_zone_name(g_zone, "guest Unreal heap"); g_what = k_ue[k].what;
+            fill_vt(b, k_ue[k].vtable, L, k_ue[k].what);
             if (!k_ue[k].obj) { gate_obs_set(OBS_UE_MALLOC, obj_made); continue; }
             *(void **)(b + k_ue[k].obj) = g_vt;
             LOG("%s: Unreal's allocator (FMallocBinned3 at main+%#llx) runs on a host malloc zone", k_ue[k].what, (unsigned long long)k_ue[k].obj);
