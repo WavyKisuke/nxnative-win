@@ -443,6 +443,13 @@ def main():
       import macho_sign
       ents = {'com.apple.developer.kernel.increased-memory-limit': True}
       t(f'entitlements asked for: {", ".join(ents)} (' + str(macho_sign.sign(str(app / 'DmIOS'), bundle_id, ents)) + '-byte ad-hoc signature)')
+      # Read the signature back (build_ipa.sh's codesign -d check): the entitlement only reaches iOS if the signing
+      # tool keeps what the executable asks for, and inside LiveContainer the limit is LiveContainer's own App ID's
+      # (GetMoreRam + reinstall), which no guest IPA can grant itself. A copy of the plist rides in the bundle for
+      # tools that take an entitlements file; iOS itself reads only the signature.
+      if macho_sign.entitlements_of(str(app / 'DmIOS')) != ents: die('the executable signature does not carry the entitlements it was signed with')
+      (app / 'DmIOS.entitlements').write_bytes(plistlib.dumps(ents, fmt=plistlib.FMT_XML))
+      t('entitlements verified in the executable signature; DmIOS.entitlements copied into the bundle')
 
     icon = Path(env.get('DM_ICON') or romfs.parent / 'icon.jpg')
     icons = icon.exists() and make_icons(icon, app)

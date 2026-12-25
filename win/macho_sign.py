@@ -38,6 +38,34 @@ def der_entitlements(ents):   # Apple's form: [APPLICATION 16] { INTEGER 1, [CON
 def blob(magic, body): return struct.pack('>II', magic, 8 + len(body)) + body
 
 
+def entitlements_of(path):
+    """The entitlements dict in the executable's embedded signature, or None when it has no signature/entitlements slot.
+    The build reads its own ad-hoc signature back with this (as build_ipa.sh does with codesign -d), so an IPA that
+    stopped asking for Increased Memory Limit fails the build instead of reaching the phone."""
+    with open(path, 'rb') as f: b = f.read()
+    if len(b) < 32 or struct.unpack_from('<I', b, 0)[0] != 0xfeedfacf: return None
+    ncmds, sizeofcmds = struct.unpack_from('<II', b, 16)
+    o, sig = 32, None
+    for _ in range(ncmds):
+        if o + 8 > 32 + sizeofcmds: break
+        cmd, cs = struct.unpack_from('<II', b, o)
+        if cs < 8: break
+        if cmd == LC_CODE_SIGNATURE: sig = struct.unpack_from('<II', b, o + 8)
+        o += cs
+    if not sig or not sig[0] or sig[0] + 12 > len(b): return None
+    off, size = sig
+    magic, total, count = struct.unpack_from('>III', b, off)
+    if magic != CSMAGIC_EMBEDDED_SIGNATURE or total > size: return None
+    for i in range(count):
+        slot, at = struct.unpack_from('>II', b, off + 12 + 8 * i)
+        if slot != CSSLOT_ENTITLEMENTS: continue
+        magic, blen = struct.unpack_from('>II', b, off + at)
+        if magic != CSMAGIC_ENTITLEMENTS or blen < 8 or off + at + blen > off + total: return None
+        try: return plistlib.loads(b[off + at + 8:off + at + blen])
+        except Exception: return None
+    return None
+
+
 def sign(path, ident, ents):
     b = bytearray(open(path, 'rb').read())
     magic, cpu, sub, ftype, ncmds, sizeofcmds, flags, _ = struct.unpack_from('<IiiIIIII', b, 0)
