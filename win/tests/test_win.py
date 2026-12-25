@@ -22,6 +22,21 @@ class Xcrun(unittest.TestCase):
         self.assertEqual(xcrun.metal_args('iphoneos', ['--version']), ['--version'])
 
 
+class Mcpu(unittest.TestCase):
+    def test_falls_back_when_clang_rejects_apple_a18(self):
+        seen = []
+        def fake_run(args, **kw):
+            cpu = next(a.split('=', 1)[1] for a in args if a.startswith('-mcpu='))
+            seen.append(cpu)
+            return subprocess.CompletedProcess(args, 0 if cpu == 'apple-a16' else 1)
+        self.assertEqual(build_app.pick_mcpu('clang', 'arm64-apple-ios26.0', run=fake_run), 'apple-a16')
+        self.assertEqual(seen, ['apple-a18', 'apple-a17', 'apple-a16'])
+
+    def test_newest_accepted_wins(self):
+        ok = lambda args, **kw: subprocess.CompletedProcess(args, 0)
+        self.assertEqual(build_app.pick_mcpu('clang', 'arm64-apple-ios26.0', run=ok), 'apple-a18')
+
+
 class Shim(unittest.TestCase):
     def run_mapped(self, code):
         env = dict(os.environ, PYTHONPATH=str(WIN / 'pyshim'), NXW_SHIM_TRACE='1')
