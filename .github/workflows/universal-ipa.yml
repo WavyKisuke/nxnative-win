@@ -294,6 +294,10 @@ jobs:
       # staging so the prepared archive cannot overwrite it. Note the
       # repo-wide Actions cache limit is 10 GB total with LRU eviction;
       # if this cache grows past that, saves start failing/evicting.
+      # The other OS's cache is a restore fallback: both jobs run the same
+      # metal.exe/metallib.exe and SDK, and every cached library is keyed by
+      # compiler identity + MSL (dmsh_mtlcache) and the CAS fingerprint, so a
+      # cross-OS entry that does not match simply misses and recompiles.
       - name: Restore compiled shader cache
         id: shader-cache
         uses: actions/cache/restore@v4
@@ -304,6 +308,7 @@ jobs:
           key: shader-${{ runner.os }}-${{ inputs.title_id }}-${{ inputs.package_version }}-${{ hashFiles('dm/gfx/tools/dmsh_*.py', 'dm/gfx/tools/dmsh_chain.lock', 'dm/gfx/tools/own_compilers.py', 'dm/ios/tools/ios_metal.py', 'dm/gfx/nvn/dmsh_chain.h') }}
           restore-keys: |
             shader-${{ runner.os }}-${{ inputs.title_id }}-${{ inputs.package_version }}-
+            shader-Linux-${{ inputs.title_id }}-${{ inputs.package_version }}-
 
       - name: Write prod.keys
         shell: pwsh
@@ -413,6 +418,8 @@ jobs:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
       WINEDEBUG: "-all"
+      WINEFSYNC: "1"
+      WINEDLLOVERRIDES: "mscoree,mshtml="
       GH_TOKEN: ${{ secrets.PORTS_TOKEN }}
       TITLE_ID: ${{ inputs.title_id }}
       PACKAGE_VERSION: ${{ inputs.package_version }}
@@ -528,6 +535,7 @@ jobs:
 
           export WINEPREFIX="$TOOLS_DIR/wineprefix"
           wine wineboot --init
+          wineserver -p || true   # keep the server (and prefix state) alive between the thousands of metal.exe launches
           echo "WINEPREFIX=$WINEPREFIX" >> "$GITHUB_ENV"
 
           cat > "$BIN_WRAP/metal" <<EOF
@@ -643,6 +651,10 @@ jobs:
       # staging so the prepared archive cannot overwrite it. Note the
       # repo-wide Actions cache limit is 10 GB total with LRU eviction;
       # if this cache grows past that, saves start failing/evicting.
+      # The other OS's cache is a restore fallback: both jobs run the same
+      # metal.exe/metallib.exe and SDK, and every cached library is keyed by
+      # compiler identity + MSL (dmsh_mtlcache) and the CAS fingerprint, so a
+      # cross-OS entry that does not match simply misses and recompiles.
       - name: Restore compiled shader cache
         id: shader-cache
         uses: actions/cache/restore@v4
@@ -653,6 +665,7 @@ jobs:
           key: shader-${{ runner.os }}-${{ inputs.title_id }}-${{ inputs.package_version }}-${{ hashFiles('dm/gfx/tools/dmsh_*.py', 'dm/gfx/tools/dmsh_chain.lock', 'dm/gfx/tools/own_compilers.py', 'dm/ios/tools/ios_metal.py', 'dm/gfx/nvn/dmsh_chain.h') }}
           restore-keys: |
             shader-${{ runner.os }}-${{ inputs.title_id }}-${{ inputs.package_version }}-
+            shader-Windows-${{ inputs.title_id }}-${{ inputs.package_version }}-
 
       - name: Write prod.keys
         shell: bash
