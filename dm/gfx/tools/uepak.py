@@ -49,31 +49,58 @@ PAK_MAGIC, ARCHIVE_VERSION = 0x5A6F12E1, 2
 JOB_MAGIC, OUT_MAGIC = 0x4a4f4d44, 0x524f4d44   # "DMOJ", "DMOR" (hle_oodle.c)
 FREQ = {0: 'vs', 1: 'hs', 2: 'ds', 3: 'ps', 4: 'gs', 5: 'cs'}   # EShaderFrequency (the archive's frequency census: 0 vertex, 3 pixel, 5 compute)
 
-_cc = _evp = None
+_cc = _evp = _cryptography = None
 _aes_provider_name = None
 _aes_checked = False
+def _aes_backend(platform=None):
+    """Which AES provider a platform uses: CommonCrypto on macOS, the Windows driver's CNG shim (which answers to
+    CommonCrypto's name) on Windows, OpenSSL libcrypto everywhere else (Linux). Gated on the platform, never on
+    whether libSystem.B.dylib loads: the driver's shim is also active on Linux (NXW_LINUX, for the subprocess
+    mappings), and a libSystem probe there used to succeed against the shim's CNG CCCrypt, which then died on
+    ctypes.WinDLL -- a name Linux ctypes does not have (Guilty Gear universal run #11)"""
+    platform = sys.platform if platform is None else platform
+    if platform == 'darwin': return 'commoncrypto'
+    if platform == 'win32': return 'cng-shim'
+    return 'openssl'
 def _aes_ecb(key, data, encrypt=False):
-    """AES-256 ECB through CommonCrypto (Mac; the Windows driver shims it onto CNG) or OpenSSL libcrypto (Linux): no Python package needed"""
-    global _cc, _evp, _aes_provider_name
+    """AES-256 ECB through the platform provider (_aes_backend): CommonCrypto (Mac), CNG through the shim
+    (Windows), OpenSSL libcrypto (Linux, with the cryptography package as a fallback): no package needed"""
+    global _cc, _evp, _cryptography, _aes_provider_name
     if len(data) % 16: raise ValueError('AES ECB data is not a whole number of blocks')
-    if _cc is None and _evp is None:
-        try:
-            _cc = ctypes.CDLL('/usr/lib/libSystem.B.dylib').CCCrypt
+    if _cc is None and _evp is None and _cryptography is None:
+        backend = _aes_backend()
+        if backend in ('commoncrypto', 'cng-shim'):
+            try:
+                _cc = ctypes.CDLL('/usr/lib/libSystem.B.dylib').CCCrypt
+            except (OSError, AttributeError) as e:
+                raise ValueError(f'no AES provider: CommonCrypto is not loadable on {sys.platform} ({e})') from None
             _cc.restype = ctypes.c_int32
             _cc.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
-            _aes_provider_name = 'Windows CNG through the CommonCrypto shim' if sys.platform == 'win32' else 'CommonCrypto'
-        except OSError:
-            for name in ('libcrypto.so.3', 'libcrypto.so', 'libeay32.dll'):
+            _aes_provider_name = 'Windows CNG through the CommonCrypto shim' if backend == 'cng-shim' else 'CommonCrypto'
+        else:
+            for name in ('libcrypto.so.3', 'libcrypto.so.1.1', 'libcrypto.so'):
                 try: _evp = ctypes.CDLL(name); break
                 except OSError: pass
-            if _evp is None: raise ValueError('no AES provider: neither CommonCrypto nor OpenSSL libcrypto is loadable')
-            _aes_provider_name = 'OpenSSL libcrypto'
-            _evp.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
-            _evp.EVP_aes_256_ecb.restype = ctypes.c_void_p
-            _evp.EVP_CipherInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
-            _evp.EVP_CIPHER_CTX_set_padding.argtypes = [ctypes.c_void_p, ctypes.c_int]
-            _evp.EVP_CipherUpdate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_int]
-            _evp.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+            if _evp is not None:
+                _aes_provider_name = 'OpenSSL libcrypto'
+                _evp.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+                _evp.EVP_aes_256_ecb.restype = ctypes.c_void_p
+                _evp.EVP_CipherInit_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+                _evp.EVP_CIPHER_CTX_set_padding.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                _evp.EVP_CipherUpdate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_int]
+                _evp.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+            else:
+                try:
+                    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+                except ImportError:
+                    raise ValueError('no AES provider: neither OpenSSL libcrypto nor the cryptography package is loadable') from None
+                _cryptography = (Cipher, algorithms, modes)
+                _aes_provider_name = 'cryptography package'
+    if _cryptography is not None:
+        Cipher, algorithms, modes = _cryptography
+        ctx = Cipher(algorithms.AES(key), modes.ECB())
+        op = ctx.encryptor() if encrypt else ctx.decryptor()
+        return op.update(data) + op.finalize()
     if _cc is not None:
         out = ctypes.create_string_buffer(len(data)); moved = ctypes.c_size_t()
         status = _cc(0 if encrypt else 1, 0, 2, key, len(key), None, data, len(data), out, len(data), ctypes.byref(moved))   # AES, ECB, no padding
@@ -92,7 +119,7 @@ def _aes_ecb(key, data, encrypt=False):
 def aes_decrypt(key, data): return _aes_ecb(key, data)
 
 def aes_provider():
-    """The AES provider's name, after a known-vector self-test (FIPS-197 AES-256): a broken Windows CNG shim must fail as itself, not as 'no window of main decrypts it'"""
+    """The AES provider's name, after a known-vector self-test (FIPS-197 AES-256): a broken provider -- the Windows CNG shim, a misrouted Linux shim -- must fail as itself, not as 'no window of main decrypts it'"""
     global _aes_checked
     if not _aes_checked:
         key, plain = bytes(range(32)), bytes.fromhex('00112233445566778899aabbccddeeff')
