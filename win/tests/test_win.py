@@ -365,7 +365,10 @@ class MergeShards(unittest.TestCase):
             self.assertTrue((shader / 'cache/b-x/k_b.json').exists())
             self.assertTrue((shader / 'ios/b-x/k_b.metallib').exists())
             self.assertFalse((shader / 'cache/b-x/_b_build.json').exists())
-            (b / 'cache/b-x').mkdir(parents=True); (b / 'cache/b-x/k_b.json').write_text('{"other":1}')
+            # a paired pixel shader duplicated into another shard (vs_pad) folds when its bytes agree
+            (b / 'cache/b-x').mkdir(parents=True); (b / 'cache/b-x/k_b.json').write_text('{}')
+            self.assertEqual(merge_shader_shards.merge(shader, [b]), 0)
+            (b / 'cache/b-x/k_b.json').write_text('{"other":1}')
             with self.assertRaises(SystemExit): merge_shader_shards.merge(shader, [b])
 
     def test_universal_workflow_sharding(self):
