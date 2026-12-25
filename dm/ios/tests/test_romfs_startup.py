@@ -93,4 +93,24 @@ class Startup(unittest.TestCase):
             self.assertEqual(locate().stdout.strip(), str(doc / 'romfs.img'))
 
 
+    def test_artifact_image_name_is_accepted_without_rename(self):
+        # The universal workflow ships "<Game>-RomFS.img" beside the IPA: copied into Documents (or a folder there) as-is it must be
+        # found, with the slim build's identity still enforced
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); doc = root / 'Documents'; doc.mkdir()
+            tmp = root / 'temp'; tmp.mkdir(); bundle = root / 'App'; bundle.mkdir()
+            source = root / 'source'; source.mkdir(); (source / 'marker').write_text('resource')
+            image.pack(source, root / 'wanted.img')
+            (bundle / 'romfs.id').write_text(image.identity(root / 'wanted.img', 'T', '1.0', 'v0') + '\n')
+            def locate():
+                result = subprocess.run([str(self.locator), str(doc), str(tmp), str(bundle)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr); return result.stdout.strip()
+            shutil.copy(root / 'wanted.img', doc / 'Guilty-Gear-Strive-USA-RomFS.img')
+            self.assertEqual(locate(), str(doc / 'Guilty-Gear-Strive-USA-RomFS.img'))
+            (doc / 'Guilty-Gear-Strive-USA-RomFS.img').unlink()
+            sub = doc / 'Guilty-Gear-Strive-USA-data'; sub.mkdir()
+            shutil.copy(root / 'wanted.img', sub / 'Guilty-Gear-Strive-USA-RomFS.img')
+            self.assertEqual(locate(), str(sub / 'Guilty-Gear-Strive-USA-RomFS.img'))
+
+
 if __name__ == '__main__': unittest.main()
