@@ -49,7 +49,9 @@ void dm_guest_sleep_ns(int64_t ns);
 static _Atomic int g_sk_used[SK_MAX];   // 1 = a local UDP descriptor is open
 static uint16_t g_sk_port[SK_MAX];      // bound port, network order, for GetSockName
 static int sk_is_local(int s) { return s >= SK_FD_BASE && s < SK_FD_BASE + SK_MAX && atomic_load(&g_sk_used[s - SK_FD_BASE]); }
-static int sk_socket(int family, int type, int proto) {
+// Exported dm_sk_* helpers: hle_offline.c's plain sockaddr/int overloads route here too, so both
+// overload families share the one local-UDP table (a game may use either; UE uses both across SDKs).
+int dm_sk_socket(int family, int type, int proto) {
     static _Atomic int logged;
     if (!atomic_exchange(&logged, 1)) LOG("socket: Socket(family=%d type=%d proto=%d) (local UDP succeeds offline, the rest ENETDOWN)", family, type, proto);
     if (family != 2 || (type & 0xf) != 2) return sk_fail();   // AF_INET, SOCK_DGRAM (type may carry SOCK_NONBLOCK/CLOEXEC bits)
@@ -59,30 +61,44 @@ static int sk_socket(int family, int type, int proto) {
     }
     return sk_fail();
 }
-static int sk_bind(int s, const void *a, unsigned n) {
+int dm_sk_bind(int s, const void *a, unsigned n) {
     static _Atomic int logged;
     if (!atomic_exchange(&logged, 1)) LOG("socket: Bind(fd=%d len=%u) -> %s", s, n, sk_is_local(s) ? "ok (local UDP)" : "ENETDOWN");
     if (!sk_is_local(s)) return sk_fail();
     if (a && n >= 4) memcpy(&g_sk_port[s - SK_FD_BASE], (const char *)a + 2, 2);   // sockaddr_in: family, port
     t_skerr = 0; return 0;
 }
-static int sk_close(int s) {
+int dm_sk_close(int s) {
     if (!sk_is_local(s)) return sk_fail();
     atomic_store(&g_sk_used[s - SK_FD_BASE], 0); t_skerr = 0; return 0;
 }
-static long sk_recv(int s, unsigned long n) {
+long dm_sk_recv(int s, unsigned long n) {
     static _Atomic int logged;
     if (!atomic_exchange(&logged, 1)) LOG("socket: Recv(fd=%d len=%lu) -> %s", s, n, sk_is_local(s) ? "EAGAIN (local UDP, nothing arrives)" : "ENETDOWN");
     if (!sk_is_local(s)) return sk_fail();
     dm_guest_sleep_ns(100 * 1000000);   // a blocking receive thread must not spin; nothing ever arrives
     t_skerr = SK_EAGAIN; return -1;
 }
-static long sk_send(int s, unsigned long n) {
+long dm_sk_send(int s, unsigned long n) {
     static _Atomic int logged;
     if (!atomic_exchange(&logged, 1)) LOG("socket: Send(fd=%d len=%lu) -> %s", s, n, sk_is_local(s) ? "dropped (local UDP)" : "ENETDOWN");
     if (!sk_is_local(s)) return sk_fail();
     t_skerr = 0; return (long)n;
 }
+int dm_sk_connect(int s, const void *a, unsigned n) { (void)a; (void)n; if (!sk_is_local(s)) return sk_fail(); t_skerr = 0; return 0; }
+int dm_sk_shutdown(int s, int how) { (void)how; if (!sk_is_local(s)) return sk_fail(); t_skerr = 0; return 0; }
+int dm_sk_getsockname(int s, void *a, unsigned *n) {
+    if (!sk_is_local(s) || !a || !n || *n < 16) return sk_fail();
+    memset(a, 0, 16); *(uint16_t *)a = 2; memcpy((char *)a + 2, &g_sk_port[s - SK_FD_BASE], 2); *n = 16; t_skerr = 0; return 0;
+}
+int dm_sk_getsockopt(int s, int l, int o, void *v, unsigned *n) {
+    (void)l; (void)o; if (!sk_is_local(s)) return sk_fail();
+    if (v && n && *n >= 4) { *(int *)v = 0; *n = 4; }
+    t_skerr = 0; return 0;
+}
+int dm_sk_setsockopt(int s, int l, int o, const void *v, unsigned n) { (void)l; (void)o; (void)v; (void)n; if (!sk_is_local(s)) return sk_fail(); t_skerr = 0; return 0; }
+int dm_sk_fcntl(int s, int c) { (void)c; if (!sk_is_local(s)) return sk_fail(); t_skerr = 0; return 0; }
+int dm_sk_last_error(void) { return t_skerr; }
 #define SKF(m, cname, ...) HLE_FORCE(m, "bsd socket service (cut): local UDP only, else -1/ENETDOWN", int, cname, __VA_ARGS__)
 // Poll / Select with nothing to wait on: descriptors are -1, none, or a local UDP socket that never
 // receives. POSIX and Horizon's bsd service ignore negative descriptors and wait out the timeout,
@@ -106,24 +122,17 @@ int dm_sk_select(int nfds, const uint64_t *r, const uint64_t *w, const uint64_t 
         if ((sets[k][fd >> 6] >> (fd & 63) & 1) && !sk_is_local(fd)) return sk_fail();
     return sk_idle(tv ? tv[0] * 1000 + tv[1] / 1000 : -1);
 }
-SKF("_ZN2nn6socket6SocketENS0_6FamilyENS0_4TypeENS0_8ProtocolE", h_sk_Socket, int a, int b, int c) { return sk_socket(a, b, c); }
-SKF("_ZN2nn6socket4BindEiPKNS0_8SockAddrEj", h_sk_Bind, int s, const void *a, unsigned n) { return sk_bind(s, a, n); }
-SKF("_ZN2nn6socket7ConnectEiPKNS0_8SockAddrEj", h_sk_Connect, int s, const void *a, unsigned n) { (void)a; (void)n; if (!sk_is_local(s)) return sk_fail(); t_skerr = 0; return 0; }
+SKF("_ZN2nn6socket6SocketENS0_6FamilyENS0_4TypeENS0_8ProtocolE", h_sk_Socket, int a, int b, int c) { return dm_sk_socket(a, b, c); }
+SKF("_ZN2nn6socket4BindEiPKNS0_8SockAddrEj", h_sk_Bind, int s, const void *a, unsigned n) { return dm_sk_bind(s, a, n); }
+SKF("_ZN2nn6socket7ConnectEiPKNS0_8SockAddrEj", h_sk_Connect, int s, const void *a, unsigned n) { return dm_sk_connect(s, a, n); }
 SKF("_ZN2nn6socket6ListenEii", h_sk_Listen, int s, int n) { (void)s; (void)n; return sk_fail(); }
 SKF("_ZN2nn6socket6AcceptEiPNS0_8SockAddrEPj", h_sk_Accept, int s, void *a, unsigned *n) { (void)s; (void)a; (void)n; return sk_fail(); }
-SKF("_ZN2nn6socket5CloseEi", h_sk_Close, int s) { return sk_close(s); }
+SKF("_ZN2nn6socket5CloseEi", h_sk_Close, int s) { return dm_sk_close(s); }
 SKF("_ZN2nn6socket11GetPeerNameEiPNS0_8SockAddrEPj", h_sk_GetPeerName, int s, void *a, unsigned *n) { (void)s; (void)a; (void)n; return sk_fail(); }
-SKF("_ZN2nn6socket11GetSockNameEiPNS0_8SockAddrEPj", h_sk_GetSockName, int s, void *a, unsigned *n) {
-    if (!sk_is_local(s) || !a || !n || *n < 16) return sk_fail();
-    memset(a, 0, 16); *(uint16_t *)a = 2; memcpy((char *)a + 2, &g_sk_port[s - SK_FD_BASE], 2); *n = 16; t_skerr = 0; return 0;
-}
-SKF("_ZN2nn6socket10GetSockOptEiNS0_5LevelENS0_6OptionEPvPj", h_sk_GetSockOpt, int s, int l, int o, void *v, unsigned *n) {
-    (void)l; (void)o; if (!sk_is_local(s)) return sk_fail();
-    if (v && n && *n >= 4) { *(int *)v = 0; *n = 4; }
-    t_skerr = 0; return 0;
-}
-SKF("_ZN2nn6socket10SetSockOptEiNS0_5LevelENS0_6OptionEPKvj", h_sk_SetSockOpt, int s, int l, int o, const void *v, unsigned n) { (void)l; (void)o; (void)v; (void)n; if (!sk_is_local(s)) return sk_fail(); t_skerr = 0; return 0; }
-SKF("_ZN2nn6socket5FcntlEiNS0_12FcntlCommandEz", h_sk_Fcntl, int s, int c) { (void)c; if (!sk_is_local(s)) return sk_fail(); t_skerr = 0; return 0; }
+SKF("_ZN2nn6socket11GetSockNameEiPNS0_8SockAddrEPj", h_sk_GetSockName, int s, void *a, unsigned *n) { return dm_sk_getsockname(s, a, n); }
+SKF("_ZN2nn6socket10GetSockOptEiNS0_5LevelENS0_6OptionEPvPj", h_sk_GetSockOpt, int s, int l, int o, void *v, unsigned *n) { return dm_sk_getsockopt(s, l, o, v, n); }
+SKF("_ZN2nn6socket10SetSockOptEiNS0_5LevelENS0_6OptionEPKvj", h_sk_SetSockOpt, int s, int l, int o, const void *v, unsigned n) { return dm_sk_setsockopt(s, l, o, v, n); }
+SKF("_ZN2nn6socket5FcntlEiNS0_12FcntlCommandEz", h_sk_Fcntl, int s, int c) { return dm_sk_fcntl(s, c); }
 SKF("_ZN2nn6socket4PollEPNS0_6PollFdEmi", h_sk_Poll, void *f, unsigned long n, int t) { return dm_sk_poll(f, n, t); }
 SKF("_ZN2nn6socket6SelectEiPNS0_5FdSetES2_S2_PNS0_7TimeValE", h_sk_Select, int n, void *r, void *w, void *e, void *t) { return dm_sk_select(n, r, w, e, t); }
 SKF("_ZN2nn6socket7EventFdEmNS0_12EventFdFlagsE", h_sk_EventFd, unsigned long v, int f) { (void)v; (void)f; return sk_fail(); }
@@ -131,10 +140,10 @@ SKF("_ZN2nn6socket11EventFdReadEiPm", h_sk_EventFdRead, int s, unsigned long *v)
 SKF("_ZN2nn6socket12EventFdWriteEim", h_sk_EventFdWrite, int s, unsigned long v) { (void)s; (void)v; return sk_fail(); }
 SKF("_ZN2nn6socket17ResolverGetOptionEPNS0_14ResolverOptionENS0_17ResolverOptionKeyE", h_sk_ResGet, void *o, int k) { (void)o; (void)k; return sk_fail(); }
 SKF("_ZN2nn6socket17ResolverSetOptionERKNS0_14ResolverOptionE", h_sk_ResSet, const void *o) { (void)o; return sk_fail(); }
-HLE_FORCE("_ZN2nn6socket4RecvEiPvmNS0_7MsgFlagE", "bsd socket service (cut): local UDP EAGAIN", long, h_sk_Recv, int s, void *b, unsigned long n, int f) { (void)b; (void)f; return sk_recv(s, n); }
-HLE_FORCE("_ZN2nn6socket8RecvFromEiPvmNS0_7MsgFlagEPNS0_8SockAddrEPj", "bsd socket service (cut): local UDP EAGAIN", long, h_sk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { (void)b; (void)f; (void)a; (void)al; return sk_recv(s, n); }
-HLE_FORCE("_ZN2nn6socket4SendEiPKvmNS0_7MsgFlagE", "bsd socket service (cut): local UDP dropped", long, h_sk_Send, int s, const void *b, unsigned long n, int f) { (void)b; (void)f; return sk_send(s, n); }
-HLE_FORCE("_ZN2nn6socket6SendToEiPKvmNS0_7MsgFlagEPKNS0_8SockAddrEj", "bsd socket service (cut): local UDP dropped", long, h_sk_SendTo, int s, const void *b, unsigned long n, int f, const void *a, unsigned al) { (void)b; (void)f; (void)a; (void)al; return sk_send(s, n); }
+HLE_FORCE("_ZN2nn6socket4RecvEiPvmNS0_7MsgFlagE", "bsd socket service (cut): local UDP EAGAIN", long, h_sk_Recv, int s, void *b, unsigned long n, int f) { (void)b; (void)f; return dm_sk_recv(s, n); }
+HLE_FORCE("_ZN2nn6socket8RecvFromEiPvmNS0_7MsgFlagEPNS0_8SockAddrEPj", "bsd socket service (cut): local UDP EAGAIN", long, h_sk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { (void)b; (void)f; (void)a; (void)al; return dm_sk_recv(s, n); }
+HLE_FORCE("_ZN2nn6socket4SendEiPKvmNS0_7MsgFlagE", "bsd socket service (cut): local UDP dropped", long, h_sk_Send, int s, const void *b, unsigned long n, int f) { (void)b; (void)f; return dm_sk_send(s, n); }
+HLE_FORCE("_ZN2nn6socket6SendToEiPKvmNS0_7MsgFlagEPKNS0_8SockAddrEj", "bsd socket service (cut): local UDP dropped", long, h_sk_SendTo, int s, const void *b, unsigned long n, int f, const void *a, unsigned al) { (void)b; (void)f; (void)a; (void)al; return dm_sk_send(s, n); }
 HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", "name resolution (cut): EAI_FAIL", int, h_sk_GetAddrInfo, const char *h, const char *s, const void *hint, void **res) {
     (void)h; (void)s; (void)hint; if (res) *res = NULL; return 4;   // EAI_FAIL
 }
@@ -142,22 +151,22 @@ HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "pairs with GetAddrInfo
 HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKcPKNS0_14ResolverOptionEm", "name resolution (cut): NULL", void *, h_sk_GetHostEnt, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; t_skerr = SK_ENETDOWN; return NULL; }
 HLE_FORCE("_ZN2nn6socket12GetLastErrorEv", "socket error code kept by the host", int, h_sk_GetLastError, void) { return t_skerr; }
 // C interface
-SKF("nnsocketSocket", h_nsk_Socket, int a, int b, int c) { return sk_socket(a, b, c); }
-SKF("nnsocketBind", h_nsk_Bind, int s, const void *a, unsigned n) { return sk_bind(s, a, n); }
-SKF("nnsocketConnect", h_nsk_Connect, int s, const void *a, unsigned n) { (void)a; (void)n; if (!sk_is_local(s)) return sk_fail(); t_skerr = 0; return 0; }
-SKF("nnsocketClose", h_nsk_Close, int s) { return sk_close(s); }
+SKF("nnsocketSocket", h_nsk_Socket, int a, int b, int c) { return dm_sk_socket(a, b, c); }
+SKF("nnsocketBind", h_nsk_Bind, int s, const void *a, unsigned n) { return dm_sk_bind(s, a, n); }
+SKF("nnsocketConnect", h_nsk_Connect, int s, const void *a, unsigned n) { return dm_sk_connect(s, a, n); }
+SKF("nnsocketClose", h_nsk_Close, int s) { return dm_sk_close(s); }
 SKF("nnsocketGetPeerName", h_nsk_GetPeerName, int s, void *a, unsigned *n) { (void)s; (void)a; (void)n; return sk_fail(); }
-SKF("nnsocketGetSockName", h_nsk_GetSockName, int s, void *a, unsigned *n) { return h_sk_GetSockName(s, a, n); }
-SKF("nnsocketGetSockOpt", h_nsk_GetSockOpt, int s, int l, int o, void *v, unsigned *n) { return h_sk_GetSockOpt(s, l, o, v, n); }
-SKF("nnsocketSetSockOpt", h_nsk_SetSockOpt, int s, int l, int o, const void *v, unsigned n) { return h_sk_SetSockOpt(s, l, o, v, n); }
-SKF("nnsocketFcntl", h_nsk_Fcntl, int s, int c) { return h_sk_Fcntl(s, c); }
+SKF("nnsocketGetSockName", h_nsk_GetSockName, int s, void *a, unsigned *n) { return dm_sk_getsockname(s, a, n); }
+SKF("nnsocketGetSockOpt", h_nsk_GetSockOpt, int s, int l, int o, void *v, unsigned *n) { return dm_sk_getsockopt(s, l, o, v, n); }
+SKF("nnsocketSetSockOpt", h_nsk_SetSockOpt, int s, int l, int o, const void *v, unsigned n) { return dm_sk_setsockopt(s, l, o, v, n); }
+SKF("nnsocketFcntl", h_nsk_Fcntl, int s, int c) { return dm_sk_fcntl(s, c); }
 SKF("nnsocketPoll", h_nsk_Poll, void *f, unsigned long n, int t) { return dm_sk_poll(f, n, t); }
 SKF("nnsocketResolverGetOption", h_nsk_ResGet, void *o, int k) { (void)o; (void)k; return sk_fail(); }
 SKF("nnsocketResolverSetOption", h_nsk_ResSet, const void *o) { (void)o; return sk_fail(); }
-HLE_FORCE("nnsocketRecv", "bsd socket service (cut): local UDP EAGAIN", long, h_nsk_Recv, int s, void *b, unsigned long n, int f) { (void)b; (void)f; return sk_recv(s, n); }
-HLE_FORCE("nnsocketRecvFrom", "bsd socket service (cut): local UDP EAGAIN", long, h_nsk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { (void)b; (void)f; (void)a; (void)al; return sk_recv(s, n); }
-HLE_FORCE("nnsocketSend", "bsd socket service (cut): local UDP dropped", long, h_nsk_Send, int s, const void *b, unsigned long n, int f) { (void)b; (void)f; return sk_send(s, n); }
-HLE_FORCE("nnsocketSendTo", "bsd socket service (cut): local UDP dropped", long, h_nsk_SendTo, int s, const void *b, unsigned long n, int f, const void *a, unsigned al) { (void)b; (void)f; (void)a; (void)al; return sk_send(s, n); }
+HLE_FORCE("nnsocketRecv", "bsd socket service (cut): local UDP EAGAIN", long, h_nsk_Recv, int s, void *b, unsigned long n, int f) { (void)b; (void)f; return dm_sk_recv(s, n); }
+HLE_FORCE("nnsocketRecvFrom", "bsd socket service (cut): local UDP EAGAIN", long, h_nsk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { (void)b; (void)f; (void)a; (void)al; return dm_sk_recv(s, n); }
+HLE_FORCE("nnsocketSend", "bsd socket service (cut): local UDP dropped", long, h_nsk_Send, int s, const void *b, unsigned long n, int f) { (void)b; (void)f; return dm_sk_send(s, n); }
+HLE_FORCE("nnsocketSendTo", "bsd socket service (cut): local UDP dropped", long, h_nsk_SendTo, int s, const void *b, unsigned long n, int f, const void *a, unsigned al) { (void)b; (void)f; (void)a; (void)al; return dm_sk_send(s, n); }
 HLE_FORCE("nnsocketGetHostByNameWithOptions", "name resolution (cut): NULL", void *, h_nsk_GetHost, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; t_skerr = SK_ENETDOWN; return NULL; }
 HLE_FORCE("nnsocketGetLastErrno", "socket error code kept by the host", int, h_nsk_GetErrno, void) { return t_skerr; }
 HLE_FORCE("nnsocketSetLastErrno", "socket error code kept by the host", void, h_nsk_SetErrno, int e) { t_skerr = e; }
