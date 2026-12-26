@@ -15,12 +15,25 @@
 static void net_log_once(_Atomic int *logged, const char *what) {
     if (!atomic_exchange(logged, 1)) LOG("net: %s (net_loopback=%d)", what, DM_GAME_NET_LOOPBACK);
 }
+int dm_net_loopback(void) { return DM_GAME_NET_LOOPBACK; }   // hle_offline.c gates (ldn, ipconfig, plain BSD)
 int dm_nifm_primary_ip(uint32_t *a) {   // also hle_offline.c's SDK 10 overload
     static _Atomic int logged; net_log_once(&logged, "nifm GetCurrentPrimaryIpAddress");
     if (!DM_GAME_NET_LOOPBACK) { if (a) *a = 0; return RES_FAIL; }
     if (a) *a = 0x0100007fu;   // 127.0.0.1, network-order bytes
     return RES_OK;
 }
+// Run #33: nifm/socket Initialize succeeded and IsNetworkAvailable/GetIp/Socket were still never
+// called, so the gate is another unlogged offline answer (ipconfig, request submission, ldn, the
+// resolver, or plain BSD socket()). For net_loopback every one of those now answers as a present
+// loopback-only network and logs its first call; other profiles keep the offline answers.
+int dm_nifm_ipconfig(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d, uint32_t *e) {
+    static _Atomic int logged; net_log_once(&logged, "nifm GetCurrentIpConfigInfo");
+    uint32_t *p[5] = {a, b, c, d, e};
+    static const uint32_t lo[5] = {0x0100007fu, 0x000000ffu, 0x0100007fu, 0x0100007fu, 0};   // 127.0.0.1, 255.0.0.0, gateway, dns, dns2 (network-order bytes)
+    for (int i = 0; i < 5; i++) if (p[i]) *p[i] = DM_GAME_NET_LOOPBACK ? lo[i] : 0;
+    return DM_GAME_NET_LOOPBACK ? RES_OK : RES_FAIL;
+}
+void dm_nifm_submit_wait(void);   // below, beside the hold state
 
 HLE_FORCE("_ZN2nn6socket10InitializeERKNS0_6ConfigE", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_socket_Initialize, const void *cfg) { (void)cfg; static _Atomic int l; net_log_once(&l, "socket Initialize(Config)"); return RES_OK; }
 HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management service; offline (cut)", Result, h_nifm_Initialize, void) { static _Atomic int l; net_log_once(&l, "nifm Initialize"); return RES_OK; }
@@ -34,7 +47,8 @@ HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management 
 // queries, 2,000 IPCs on the Switch but 0.1 ms here, so it cancelled and submitted again forever (1.17 billion queries a minute, a host core). Its stamp, now_ns() | 1, also read
 // as settled at once whenever the next query came within the same 42 ns clock tick (30% of Hades' submissions)
 static _Atomic int g_nifm_hold;   // queries the pending request still answers "on hold" (0 = none, or settled)
-HLE_FORCE("_ZN2nn4nifm20SubmitNetworkRequestEv", "offline: the request is on hold for the first query, then settles as unavailable", void, h_nifm_Submit, void) { atomic_store(&g_nifm_hold, 1); }
+HLE_FORCE("_ZN2nn4nifm20SubmitNetworkRequestEv", "offline: the request is on hold for the first query, then settles as unavailable", void, h_nifm_Submit, void) { static _Atomic int l; net_log_once(&l, "nifm SubmitNetworkRequest"); atomic_store(&g_nifm_hold, 1); }
+void dm_nifm_submit_wait(void) { static _Atomic int l; net_log_once(&l, "nifm SubmitNetworkRequestAndWait"); atomic_store(&g_nifm_hold, 0); }
 HLE_FORCE("_ZN2nn4nifm20CancelNetworkRequestEv", "offline: drops the pending request", void, h_nifm_Cancel, void) { atomic_store(&g_nifm_hold, 0); }
 HLE_FORCE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", "offline: on hold for the first query after the submission", int, h_nifm_OnHold, void) {
     int h = atomic_load(&g_nifm_hold);
@@ -42,7 +56,7 @@ HLE_FORCE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", "offline: on hold for the fir
     return h > 0;
 }
 HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "offline: the network is always unavailable", int, h_nifm_Available, void) { static _Atomic int l; net_log_once(&l, "nifm IsNetworkAvailable"); return DM_GAME_NET_LOOPBACK ? 1 : 0; }
-HLE_FORCE("_ZN2nn4nifm31HandleNetworkRequestErrorResultEv", "offline: reports failure, shows no system network screen", Result, h_nifm_HandleErr, void) { return RES_FAIL; }
+HLE_FORCE("_ZN2nn4nifm31HandleNetworkRequestErrorResultEv", "offline: not resolved, shows no system network screen; loopback: resolved", unsigned, h_nifm_HandleErr, void) { static _Atomic int l; net_log_once(&l, "nifm HandleNetworkRequestErrorResult"); return DM_GAME_NET_LOOPBACK ? 1u : 0u; }
 HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", "offline: no IP", Result, h_nifm_GetIp, uint32_t *a) { return dm_nifm_primary_ip(a); }
 HLE_FORCE("_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE", "offline: no proxy setting", Result, h_nifm_GetProxy, void *p) { (void)p; return RES_FAIL; }
 HLE_FORCE("nnsslInitialize", "connects to the ssl service; the network library's global init needs it to succeed, offline creates no session (cut)", Result, h_ssl_Initialize, void) { return RES_OK; }
@@ -124,6 +138,7 @@ int dm_sk_getsockopt(int s, int l, int o, void *v, unsigned *n) {
 int dm_sk_setsockopt(int s, int l, int o, const void *v, unsigned n) { (void)l; (void)o; (void)v; (void)n; if (!sk_is_local(s)) return sk_fail(); t_skerr = 0; return 0; }
 int dm_sk_fcntl(int s, int c) { (void)c; if (!sk_is_local(s)) return sk_fail(); t_skerr = 0; return 0; }
 int dm_sk_last_error(void) { return t_skerr; }
+int dm_getaddrinfo(const char *h, void **res); static void *dm_gethostent(const char *n);
 #define SKF(m, cname, ...) HLE_FORCE(m, "bsd socket service (cut): local UDP only, else -1/ENETDOWN", int, cname, __VA_ARGS__)
 // Poll / Select with nothing to wait on: descriptors are -1, none, or a local UDP socket that never
 // receives. POSIX and Horizon's bsd service ignore negative descriptors and wait out the timeout,
@@ -185,7 +200,7 @@ HLE_FORCE("_ZN2nn6socket8RecvFromEiPvmNS0_7MsgFlagEPNS0_8SockAddrEPj", "bsd sock
 HLE_FORCE("_ZN2nn6socket4SendEiPKvmNS0_7MsgFlagE", "bsd socket service (cut): local UDP dropped", long, h_sk_Send, int s, const void *b, unsigned long n, int f) { (void)b; (void)f; return dm_sk_send(s, n); }
 HLE_FORCE("_ZN2nn6socket6SendToEiPKvmNS0_7MsgFlagEPKNS0_8SockAddrEj", "bsd socket service (cut): local UDP dropped", long, h_sk_SendTo, int s, const void *b, unsigned long n, int f, const void *a, unsigned al) { (void)b; (void)f; (void)a; (void)al; return dm_sk_send(s, n); }
 HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", "name resolution (cut): EAI_FAIL", int, h_sk_GetAddrInfo, const char *h, const char *s, const void *hint, void **res) {
-    (void)s; (void)hint; static _Atomic int l; if (!atomic_exchange(&l, 1)) LOG("net: socket GetAddrInfo(%.32s) -> EAI_FAIL", h ? h : "(null)"); if (res) *res = NULL; return 4;   // EAI_FAIL
+    (void)s; (void)hint; return dm_getaddrinfo(h, res);
 }
 HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "pairs with GetAddrInfo (cut)", void, h_sk_FreeAddrInfo, void *ai) { (void)ai; }
 HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKcPKNS0_14ResolverOptionEm", "name resolution (cut): NULL", void *, h_sk_GetHostEnt, const char *n, const void *o, unsigned long c) { (void)o; (void)c; static _Atomic int l; if (!atomic_exchange(&l, 1)) LOG("net: socket GetHostEntByName(%.32s) -> NULL", n ? n : "(null)"); t_skerr = SK_ENETDOWN; return NULL; }
@@ -207,9 +222,44 @@ HLE_FORCE("nnsocketRecv", "bsd socket service (cut): local UDP EAGAIN", long, h_
 HLE_FORCE("nnsocketRecvFrom", "bsd socket service (cut): local UDP EAGAIN", long, h_nsk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { (void)b; (void)f; (void)a; (void)al; return dm_sk_recv(s, n); }
 HLE_FORCE("nnsocketSend", "bsd socket service (cut): local UDP dropped", long, h_nsk_Send, int s, const void *b, unsigned long n, int f) { (void)b; (void)f; return dm_sk_send(s, n); }
 HLE_FORCE("nnsocketSendTo", "bsd socket service (cut): local UDP dropped", long, h_nsk_SendTo, int s, const void *b, unsigned long n, int f, const void *a, unsigned al) { (void)b; (void)f; (void)a; (void)al; return dm_sk_send(s, n); }
-HLE_FORCE("nnsocketGetHostByNameWithOptions", "name resolution (cut): NULL", void *, h_nsk_GetHost, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; t_skerr = SK_ENETDOWN; return NULL; }
+HLE_FORCE("nnsocketGetHostByNameWithOptions", "name resolution: loopback under net_loopback, else NULL", void *, h_nsk_GetHost, const char *n, const void *o, unsigned long c) { (void)o; (void)c; return dm_gethostent(n); }
 HLE_FORCE("nnsocketGetLastErrno", "socket error code kept by the host", int, h_nsk_GetErrno, void) { return t_skerr; }
 HLE_FORCE("nnsocketSetLastErrno", "socket error code kept by the host", void, h_nsk_SetErrno, int e) { t_skerr = e; }
+
+// Resolver under net_loopback: every name is 127.0.0.1, so a local-address lookup (UE's
+// GetLocalHostAddr) succeeds instead of handing back a null address/socket. Static storage, never freed.
+typedef struct { int flags, family, socktype, protocol; unsigned addrlen; void *addr; char *canon; void *next; } dm_addrinfo;
+static uint8_t g_lo_sockaddr[16] = {16, 2, 0, 0, 127, 0, 0, 1};
+static dm_addrinfo g_lo_ai = {0, 2, 2, 17, 16, g_lo_sockaddr, (char *)"localhost", NULL};
+int dm_getaddrinfo(const char *h, void **res) {
+    static _Atomic int l; if (!atomic_exchange(&l, 1)) LOG("net: GetAddrInfo(%.32s) -> %s", h ? h : "(null)", DM_GAME_NET_LOOPBACK ? "127.0.0.1 (loopback)" : "EAI_FAIL");
+    if (!DM_GAME_NET_LOOPBACK) { if (res) *res = NULL; return 4; }
+    if (res) *res = &g_lo_ai;
+    return 0;
+}
+static void *dm_gethostent(const char *n) {
+    static char *aliases[] = {NULL}; static uint8_t addr[4] = {127, 0, 0, 1}; static char *addrs[] = {(char *)addr, NULL};
+    static struct { char *name, **aliases; int addrtype, length; char **addr_list; } he = {(char *)"localhost", aliases, 2, 4, addrs};
+    static _Atomic int l; if (!atomic_exchange(&l, 1)) LOG("net: GetHostEntByName(%.32s) -> %s", n ? n : "(null)", DM_GAME_NET_LOOPBACK ? "127.0.0.1 (loopback)" : "NULL");
+    if (!DM_GAME_NET_LOOPBACK) { t_skerr = SK_ENETDOWN; return NULL; }
+    return &he;
+}
+// Plain BSD C names (sdk libc): an engine may create its socket here instead of nn::socket, which
+// no log would have shown. Same local-UDP table; close/fcntl stay generic and are not taken over.
+HLE_FORCE("socket", "plain BSD socket: local UDP only, else -1/ENETDOWN", int, h_bsd_Socket, int a, int b, int c) { return dm_sk_socket(a, b, c); }
+HLE_FORCE("bind", "plain BSD bind: local UDP only", int, h_bsd_Bind, int s, const void *a, unsigned n) { return dm_sk_bind(s, a, n); }
+HLE_FORCE("connect", "plain BSD connect: local UDP only", int, h_bsd_Connect, int s, const void *a, unsigned n) { return dm_sk_connect(s, a, n); }
+HLE_FORCE("shutdown", "plain BSD shutdown: local UDP only", int, h_bsd_Shutdown, int s, int h) { return dm_sk_shutdown(s, h); }
+HLE_FORCE("getsockname", "plain BSD getsockname: local UDP only", int, h_bsd_GetSockName, int s, void *a, unsigned *n) { return dm_sk_getsockname(s, a, n); }
+HLE_FORCE("getsockopt", "plain BSD getsockopt: local UDP only", int, h_bsd_GetSockOpt, int s, int l, int o, void *v, unsigned *n) { return dm_sk_getsockopt(s, l, o, v, n); }
+HLE_FORCE("setsockopt", "plain BSD setsockopt: local UDP only", int, h_bsd_SetSockOpt, int s, int l, int o, const void *v, unsigned n) { return dm_sk_setsockopt(s, l, o, v, n); }
+HLE_FORCE("recv", "plain BSD recv: local UDP EAGAIN", long, h_bsd_Recv, int s, void *b, unsigned long n, int f) { (void)b; (void)f; return dm_sk_recv(s, n); }
+HLE_FORCE("recvfrom", "plain BSD recvfrom: local UDP EAGAIN", long, h_bsd_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { (void)b; (void)f; (void)a; (void)al; return dm_sk_recv(s, n); }
+HLE_FORCE("send", "plain BSD send: local UDP dropped", long, h_bsd_Send, int s, const void *b, unsigned long n, int f) { (void)b; (void)f; return dm_sk_send(s, n); }
+HLE_FORCE("sendto", "plain BSD sendto: local UDP dropped", long, h_bsd_SendTo, int s, const void *b, unsigned long n, int f, const void *a, unsigned al) { (void)b; (void)f; (void)a; (void)al; return dm_sk_send(s, n); }
+HLE_FORCE("getaddrinfo", "plain BSD resolver: loopback under net_loopback, else EAI_FAIL", int, h_bsd_GetAddrInfo, const char *h, const char *s, const void *hint, void **res) { (void)s; (void)hint; return dm_getaddrinfo(h, res); }
+HLE_FORCE("freeaddrinfo", "plain BSD resolver: static loopback result, nothing to free", void, h_bsd_FreeAddrInfo, void *ai) { (void)ai; }
+HLE_FORCE("gethostbyname", "plain BSD resolver: loopback under net_loopback, else NULL", void *, h_bsd_GetHostByName, const char *n) { return dm_gethostent(n); }
 
 // ---------- ssl: offline, Initialize succeeds (the network library's global initialization depends on it), everything else that contacts the service fails ----------
 // Not cut: Context / Connection construction and destruction, Context::GetContextId (only read and write game objects).
