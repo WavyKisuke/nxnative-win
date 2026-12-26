@@ -101,6 +101,7 @@ class GuiltyGearWiring(unittest.TestCase):
 
     def test_rewriter_and_host_wiring(self):
         patch = (REPO / 'dm/tools/patch_nso.py').read_text()
+        compile(patch, 'patch_nso.py', 'exec')  # run #29: a comment swallowed the closing paren on the UE_MALLOC_SLOT line
         self.assertIn('ue_malloc.find', patch)
         self.assertIn('ue_malloc.cut(IMG, _off)', patch)  # byte-order original, run #27
         self.assertIn('UE_MALLOC_VT', patch)
