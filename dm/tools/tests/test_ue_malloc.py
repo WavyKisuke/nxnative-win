@@ -104,6 +104,12 @@ class GuiltyGearWiring(unittest.TestCase):
         self.assertIn('ue_malloc.find', patch)
         self.assertIn('ue_malloc.cut(IMG, _off)', patch)  # byte-order original, run #27
         self.assertIn('UE_MALLOC_VT', patch)
+        # run #28: slot must be hex in fixups (loader.c parses %lx);
+        # decimal 19 was read back as 0x19=25, an unknown layout, so the
+        # host allocator never installed while the constructor was cut
+        self.assertIn('UE_MALLOC_SLOT\\t{UE_MALLOC[2]:#x}', patch)
+        self.assertEqual(int(f'{19:#x}', 16), 19)
+        self.assertEqual(int('19', 16), 25)
         self.assertIn('21 | 1 << 8', patch)  # gate on cut call, object in x0
         self.assertIn('ue_malloc_cut is on for this profile but', patch)  # CI fails loudly
         host = (REPO / 'dm/host/hle_uemalloc.c').read_text()
