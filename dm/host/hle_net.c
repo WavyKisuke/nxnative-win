@@ -2,9 +2,28 @@
 // Cuts: nifm reports no network; socket only hooks up Initialize (returns success, creates no session), the rest of socket/ssl/friends are hooked up as failures when they come into use.
 #include "hle.h"
 #include <stdatomic.h>
+#ifndef DM_GAME_NET_LOOPBACK
+#define DM_GAME_NET_LOOPBACK 0   // synthetic test profiles without the generated header row
+#endif
+// Run #32 (Guilty Gear Strive): the recv-packet crash repeated at main+0xc337f0 with NO Socket()
+// call ever logged, disproving "Socket returned -1" as the gate: creation is refused earlier,
+// before Socket(), most plausibly by nifm reporting no network / no primary IP, and the engine
+// hands back a null socket object anyway. Profiles with net_loopback report a loopback-only
+// network (available, primary IP 127.0.0.1) so creation proceeds to the local UDP descriptor
+// below; no host socket is opened and nothing can arrive, so the game stays offline. Every net
+// gate logs its first call, so the next boot log names the gate either way.
+static void net_log_once(_Atomic int *logged, const char *what) {
+    if (!atomic_exchange(logged, 1)) LOG("net: %s (net_loopback=%d)", what, DM_GAME_NET_LOOPBACK);
+}
+int dm_nifm_primary_ip(uint32_t *a) {   // also hle_offline.c's SDK 10 overload
+    static _Atomic int logged; net_log_once(&logged, "nifm GetCurrentPrimaryIpAddress");
+    if (!DM_GAME_NET_LOOPBACK) { if (a) *a = 0; return RES_FAIL; }
+    if (a) *a = 0x0100007fu;   // 127.0.0.1, network-order bytes
+    return RES_OK;
+}
 
-HLE_FORCE("_ZN2nn6socket10InitializeERKNS0_6ConfigE", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_socket_Initialize, const void *cfg) { (void)cfg; return RES_OK; }
-HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management service; offline (cut)", Result, h_nifm_Initialize, void) { return RES_OK; }
+HLE_FORCE("_ZN2nn6socket10InitializeERKNS0_6ConfigE", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_socket_Initialize, const void *cfg) { (void)cfg; static _Atomic int l; net_log_once(&l, "socket Initialize(Config)"); return RES_OK; }
+HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management service; offline (cut)", Result, h_nifm_Initialize, void) { static _Atomic int l; net_log_once(&l, "nifm Initialize"); return RES_OK; }
 // The request is asynchronous on Horizon: SubmitNetworkRequest only hands it to the nifm service, and IsNetworkRequestOnHold stays true until the service has evaluated it, so a query
 // right after the submission finds it on hold. Pikmin 4 (Unreal Engine 4.26, main+0x203f3b0) relies on that: it starts its BCAT thread, whose Run (main+0x203f510) sets its status
 // to 2, submits, waits while on hold and sets 6 (done, offline), and only then stores status 1 itself; answered at once, a thread that ran first finished before that store, the 1 stayed,
@@ -22,9 +41,9 @@ HLE_FORCE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", "offline: on hold for the fir
     while (h > 0 && !atomic_compare_exchange_weak(&g_nifm_hold, &h, h - 1)) {}
     return h > 0;
 }
-HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "offline: the network is always unavailable", int, h_nifm_Available, void) { return 0; }
+HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "offline: the network is always unavailable", int, h_nifm_Available, void) { static _Atomic int l; net_log_once(&l, "nifm IsNetworkAvailable"); return DM_GAME_NET_LOOPBACK ? 1 : 0; }
 HLE_FORCE("_ZN2nn4nifm31HandleNetworkRequestErrorResultEv", "offline: reports failure, shows no system network screen", Result, h_nifm_HandleErr, void) { return RES_FAIL; }
-HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", "offline: no IP", Result, h_nifm_GetIp, uint32_t *a) { if (a) *a = 0; return RES_FAIL; }
+HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", "offline: no IP", Result, h_nifm_GetIp, uint32_t *a) { return dm_nifm_primary_ip(a); }
 HLE_FORCE("_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE", "offline: no proxy setting", Result, h_nifm_GetProxy, void *p) { (void)p; return RES_FAIL; }
 HLE_FORCE("nnsslInitialize", "connects to the ssl service; the network library's global init needs it to succeed, offline creates no session (cut)", Result, h_ssl_Initialize, void) { return RES_OK; }
 HLE_FORCE("nnsslFinalize", "pairs with nnsslInitialize (cut)", Result, h_ssl_Finalize, void) { return RES_OK; }
@@ -68,7 +87,13 @@ int dm_sk_bind(int s, const void *a, unsigned n) {
     if (a && n >= 4) memcpy(&g_sk_port[s - SK_FD_BASE], (const char *)a + 2, 2);   // sockaddr_in: family, port
     t_skerr = 0; return 0;
 }
+#define EFD_BASE (SK_FD_BASE + SK_MAX)
+#define EFD_MAX 64
+static _Atomic int g_efd_used[EFD_MAX];
+static _Atomic unsigned long g_efd_count[EFD_MAX];
+static int sk_is_efd(int s) { return s >= EFD_BASE && s < EFD_BASE + EFD_MAX && atomic_load(&g_efd_used[s - EFD_BASE]); }
 int dm_sk_close(int s) {
+    if (sk_is_efd(s)) { atomic_store(&g_efd_used[s - EFD_BASE], 0); atomic_store(&g_efd_count[s - EFD_BASE], 0); t_skerr = 0; return 0; }
     if (!sk_is_local(s)) return sk_fail();
     atomic_store(&g_sk_used[s - SK_FD_BASE], 0); t_skerr = 0; return 0;
 }
@@ -112,14 +137,16 @@ static int sk_idle(int64_t ms) { dm_guest_sleep_ns((ms < 0 ? 100 : ms) * 1000000
 typedef struct { int32_t fd; int16_t events, revents; } sk_pollfd;
 int dm_sk_poll(void *fds, uint64_t n, int ms) {   // also hle_offline.c's plain pollfd form
     sk_pollfd *p = fds;
-    for (uint64_t i = 0; i < n; i++) if (p[i].fd >= 0 && !sk_is_local(p[i].fd)) return sk_fail();
-    for (uint64_t i = 0; i < n; i++) p[i].revents = 0;
-    return sk_idle(ms);
+    for (uint64_t i = 0; i < n; i++) if (p[i].fd >= 0 && !sk_is_local(p[i].fd) && !sk_is_efd(p[i].fd)) return sk_fail();
+    int ready = 0;
+    for (uint64_t i = 0; i < n; i++) { p[i].revents = 0;
+        if (sk_is_efd(p[i].fd) && atomic_load(&g_efd_count[p[i].fd - EFD_BASE]) > 0) { p[i].revents = p[i].events & 1; ready += p[i].revents != 0; } }
+    return ready ? ready : sk_idle(ms);
 }
 int dm_sk_select(int nfds, const uint64_t *r, const uint64_t *w, const uint64_t *e, const int64_t *tv) {   // fd_set: 1024 bits; timeval: {i64 seconds, i64 microseconds}
     const uint64_t *sets[3] = {r, w, e};
     for (int k = 0; k < 3; k++) for (int fd = 0; sets[k] && fd < nfds && fd < 1024; fd++)
-        if ((sets[k][fd >> 6] >> (fd & 63) & 1) && !sk_is_local(fd)) return sk_fail();
+        if ((sets[k][fd >> 6] >> (fd & 63) & 1) && !sk_is_local(fd) && !sk_is_efd(fd)) return sk_fail();
     return sk_idle(tv ? tv[0] * 1000 + tv[1] / 1000 : -1);
 }
 SKF("_ZN2nn6socket6SocketENS0_6FamilyENS0_4TypeENS0_8ProtocolE", h_sk_Socket, int a, int b, int c) { return dm_sk_socket(a, b, c); }
@@ -135,9 +162,22 @@ SKF("_ZN2nn6socket10SetSockOptEiNS0_5LevelENS0_6OptionEPKvj", h_sk_SetSockOpt, i
 SKF("_ZN2nn6socket5FcntlEiNS0_12FcntlCommandEz", h_sk_Fcntl, int s, int c) { return dm_sk_fcntl(s, c); }
 SKF("_ZN2nn6socket4PollEPNS0_6PollFdEmi", h_sk_Poll, void *f, unsigned long n, int t) { return dm_sk_poll(f, n, t); }
 SKF("_ZN2nn6socket6SelectEiPNS0_5FdSetES2_S2_PNS0_7TimeValE", h_sk_Select, int n, void *r, void *w, void *e, void *t) { return dm_sk_select(n, r, w, e, t); }
-SKF("_ZN2nn6socket7EventFdEmNS0_12EventFdFlagsE", h_sk_EventFd, unsigned long v, int f) { (void)v; (void)f; return sk_fail(); }
-SKF("_ZN2nn6socket11EventFdReadEiPm", h_sk_EventFdRead, int s, unsigned long *v) { (void)s; (void)v; return sk_fail(); }
-SKF("_ZN2nn6socket12EventFdWriteEim", h_sk_EventFdWrite, int s, unsigned long v) { (void)s; (void)v; return sk_fail(); }
+// EventFd: a process-local counter descriptor (WavyPorts' offline BSD service supplies the same;
+// engines wake their own receive threads with it). Read drains the counter, write adds to it.
+SKF("_ZN2nn6socket7EventFdEmNS0_12EventFdFlagsE", h_sk_EventFd, unsigned long v, int f) {
+    (void)f; static _Atomic int l; net_log_once(&l, "socket EventFd");
+    for (int i = 0; i < EFD_MAX; i++) { int want = 0;
+        if (atomic_compare_exchange_strong(&g_efd_used[i], &want, 1)) { atomic_store(&g_efd_count[i], v); t_skerr = 0; return EFD_BASE + i; } }
+    return sk_fail();
+}
+SKF("_ZN2nn6socket11EventFdReadEiPm", h_sk_EventFdRead, int s, unsigned long *v) {
+    if (!sk_is_efd(s) || !v) return sk_fail();
+    *v = atomic_exchange(&g_efd_count[s - EFD_BASE], 0); t_skerr = 0; return 0;
+}
+SKF("_ZN2nn6socket12EventFdWriteEim", h_sk_EventFdWrite, int s, unsigned long v) {
+    if (!sk_is_efd(s)) return sk_fail();
+    atomic_fetch_add(&g_efd_count[s - EFD_BASE], v); t_skerr = 0; return 0;
+}
 SKF("_ZN2nn6socket17ResolverGetOptionEPNS0_14ResolverOptionENS0_17ResolverOptionKeyE", h_sk_ResGet, void *o, int k) { (void)o; (void)k; return sk_fail(); }
 SKF("_ZN2nn6socket17ResolverSetOptionERKNS0_14ResolverOptionE", h_sk_ResSet, const void *o) { (void)o; return sk_fail(); }
 HLE_FORCE("_ZN2nn6socket4RecvEiPvmNS0_7MsgFlagE", "bsd socket service (cut): local UDP EAGAIN", long, h_sk_Recv, int s, void *b, unsigned long n, int f) { (void)b; (void)f; return dm_sk_recv(s, n); }
@@ -145,10 +185,10 @@ HLE_FORCE("_ZN2nn6socket8RecvFromEiPvmNS0_7MsgFlagEPNS0_8SockAddrEPj", "bsd sock
 HLE_FORCE("_ZN2nn6socket4SendEiPKvmNS0_7MsgFlagE", "bsd socket service (cut): local UDP dropped", long, h_sk_Send, int s, const void *b, unsigned long n, int f) { (void)b; (void)f; return dm_sk_send(s, n); }
 HLE_FORCE("_ZN2nn6socket6SendToEiPKvmNS0_7MsgFlagEPKNS0_8SockAddrEj", "bsd socket service (cut): local UDP dropped", long, h_sk_SendTo, int s, const void *b, unsigned long n, int f, const void *a, unsigned al) { (void)b; (void)f; (void)a; (void)al; return dm_sk_send(s, n); }
 HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", "name resolution (cut): EAI_FAIL", int, h_sk_GetAddrInfo, const char *h, const char *s, const void *hint, void **res) {
-    (void)h; (void)s; (void)hint; if (res) *res = NULL; return 4;   // EAI_FAIL
+    (void)s; (void)hint; static _Atomic int l; if (!atomic_exchange(&l, 1)) LOG("net: socket GetAddrInfo(%.32s) -> EAI_FAIL", h ? h : "(null)"); if (res) *res = NULL; return 4;   // EAI_FAIL
 }
 HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "pairs with GetAddrInfo (cut)", void, h_sk_FreeAddrInfo, void *ai) { (void)ai; }
-HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKcPKNS0_14ResolverOptionEm", "name resolution (cut): NULL", void *, h_sk_GetHostEnt, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; t_skerr = SK_ENETDOWN; return NULL; }
+HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKcPKNS0_14ResolverOptionEm", "name resolution (cut): NULL", void *, h_sk_GetHostEnt, const char *n, const void *o, unsigned long c) { (void)o; (void)c; static _Atomic int l; if (!atomic_exchange(&l, 1)) LOG("net: socket GetHostEntByName(%.32s) -> NULL", n ? n : "(null)"); t_skerr = SK_ENETDOWN; return NULL; }
 HLE_FORCE("_ZN2nn6socket12GetLastErrorEv", "socket error code kept by the host", int, h_sk_GetLastError, void) { return t_skerr; }
 // C interface
 SKF("nnsocketSocket", h_nsk_Socket, int a, int b, int c) { return dm_sk_socket(a, b, c); }
