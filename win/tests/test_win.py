@@ -666,5 +666,41 @@ subprocess.run(['xcrun', '-sdk', 'iphoneos', 'metallib', {str(td / 'x.air')!r}, 
             self.assertNotIn('metallib.exe', log)
             self.assertNotIn(' -c ', log)                          # link mode, no -c
 
+
+class HleForceSymbols(unittest.TestCase):
+    # load_modules aborts on a duplicate forced-takeover entry (run #31: hle_net.c and
+    # hle_offline.c both registered nn::socket::SendTo MsgFlag/SockAddr). Catch it here, in CI,
+    # not on device: every HLE_FORCE symbol in dm/host must be registered exactly once,
+    # including through wrapper macros (SKF/SSF/PALMA_FAIL/IKB_IGNORE and any future #define
+    # whose body is an HLE_FORCE call).
+    @staticmethod
+    def duplicates(texts):
+        import re
+        macros = {'HLE_FORCE', 'HLE_FORCE_BIG'}
+        for text in texts.values():
+            macros.update(re.findall(r'#define\s+(\w+)\([^)]*\)\s+HLE_FORCE(?:_BIG)?\s*\(', text))
+        pat = re.compile(r'\b(?:' + '|'.join(sorted(macros)) + r')\s*\(\s*"([^"]+)"')
+        seen, dup = {}, {}
+        for name, text in texts.items():
+            for sym in pat.findall(text):
+                if sym in seen: dup.setdefault(sym, [seen[sym]]).append(name)
+                else: seen[sym] = name
+        return dup
+
+    def test_no_duplicate_forced_takeover_symbols(self):
+        host = REPO / 'dm/host'
+        texts = {f.name: f.read_text(errors='replace')
+                 for f in sorted(host.glob('*.c')) + sorted(host.glob('*.m'))}
+        self.assertGreater(len(texts), 10)
+        self.assertEqual(self.duplicates(texts), {})
+
+    def test_duplicate_check_catches_a_planted_duplicate(self):
+        texts = {'a.c': 'HLE_FORCE("_ZN2nn6socket6SendToEiPKvmNS0_7MsgFlagEPKNS0_8SockAddrEj", "x", long, h_a, int s) { return -1; }',
+                 'b.c': '#define SKF(m, cname, ...) HLE_FORCE(m, "y", int, cname, __VA_ARGS__)\n'
+                        'SKF("_ZN2nn6socket6SendToEiPKvmNS0_7MsgFlagEPKNS0_8SockAddrEj", h_b, int s) { return -1; }'}
+        self.assertEqual(list(self.duplicates(texts)),
+                         ['_ZN2nn6socket6SendToEiPKvmNS0_7MsgFlagEPKNS0_8SockAddrEj'])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
