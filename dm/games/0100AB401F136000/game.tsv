@@ -50,3 +50,7 @@ sys_resource	0x5000000
 # Unreal Engine 4 project RED, Pak v9: 408,330 entries; shaders inline in cooked .uexp packages and Engine/GlobalShaderCache-GLSL_SWITCH.bin.
 shader_groups	GlobalShaderCache=global #Engine/=engine #RED/=game
 shader_note	Guilty Gear Strive shaders (Unreal Engine 4, inline in cooked packages)
+
+# Run #32: same recv-packet crash with no Socket() call ever logged, so creation is gated before
+# Socket(); report a loopback-only network so the engine creates its local UDP socket (hle_net.c).
+net_loopback	1
