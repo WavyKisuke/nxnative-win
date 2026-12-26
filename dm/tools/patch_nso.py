@@ -1518,7 +1518,7 @@ with open(P('fixups.tsv'), 'w') as f:
     for k in KEY_INDEX: f.write(f'# KEY_{k}_IDX\t{KEY_INDEX[k]}\n')
     if FS_STATE_OFF: f.write(f'# FPS_STATE_OFF\t{FS_STATE_OFF:#x}\n')   # frame step state page (FRAME_STEP): the loader writes the target fps there
     if RENDER_SCALE: f.write('# RENDER_SCALE\t1\n')   # a render-scale stub reads state +0x10 (the loader ignores the key; dm/games/settings.py offers the setting by it)
-    if UE_MALLOC: f.write(f'# UE_MALLOC_VT\t{UE_MALLOC[1]:#x}\n# UE_MALLOC_SLOT\t{UE_MALLOC[2]:#x}\n'   # slot in hex like every fixups value: loader.c sscanf %lx read decimal 19 as 0x19=25 (run #28))   # FMallocBinned3 vtable + name-getter slot (ue_malloc.py); hle_uemalloc.c fills the host vtable for that layout
+    if UE_MALLOC: f.write(f'# UE_MALLOC_VT\t{UE_MALLOC[1]:#x}\n# UE_MALLOC_SLOT\t{UE_MALLOC[2]:#x}\n')   # slot in hex like every fixups value: loader.c sscanf %lx read decimal 19 as 0x19=25 (run #28); FMallocBinned3 vtable + name-getter slot (ue_malloc.py), hle_uemalloc.c fills the host vtable for that layout
     if NAME == 'main':
         for capability in PATCHES['CAPABILITIES'].get(BUILD_ID, ()):
             assert re.fullmatch(r'[A-Z][A-Z0-9_]*', capability), f'invalid capability {capability}'
